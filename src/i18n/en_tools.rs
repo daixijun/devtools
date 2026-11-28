@@ -28,6 +28,14 @@ pub const EN_TOOLS: &[(&str, &str)] = &[
     ("证书已被吊销", "Certificate has been revoked"),
     ("证书包含未被处理的 critical 扩展", "Certificate contains an unhandled critical extension"),
     (
+        "证书链包含不受支持或已弃用的签名算法（如 SHA-1）",
+        "Certificate chain contains an unsupported or deprecated signature algorithm (e.g. SHA-1)",
+    ),
+    (
+        "证书用途（Extended Key Usage）不包含服务器认证",
+        "Certificate purpose (Extended Key Usage) does not include server authentication",
+    ),
+    (
         "证书签名无法通过其颁发者公钥验证",
         "Certificate signature cannot be verified with its issuer's public key",
     ),
@@ -176,10 +184,6 @@ pub const EN_TOOLS: &[(&str, &str)] = &[
      "Disable TLS compression. Apache: SSLCompression off; Nginx: ssl_compression off."),
     // ---- 套件类发现 ----
     ("接受出口级（EXPORT）加密套件", "Accepts export-grade (EXPORT) cipher suites"),
-    (
-        "出口级套件使用 40/56 位密钥，可被现代算力实时破解，是 FREAK 和 Logjam 攻击的前提。",
-        "Export-grade suites use 40/56-bit keys that can be broken in real time by modern hardware, enabling FREAK and Logjam attacks.",
-    ),
     ("握手探测确认服务器接受了出口级套件：{}",
      "Handshake probe confirmed the server accepts export-grade suites: {}"),
     ("从服务器配置中移除所有 EXPORT 级加密套件，并更新 OpenSSL 到已修补版本。",
@@ -202,23 +206,13 @@ pub const EN_TOOLS: &[(&str, &str)] = &[
      "Handshake probe confirmed the server accepts NULL/anonymous suites: {}"),
     ("禁用所有 NULL 与匿名（aNULL/anon）加密套件。",
      "Disable all NULL and anonymous (aNULL/anon) cipher suites."),
-    ("接受 64 位分组密码（3DES/DES）", "Accepts 64-bit block ciphers (3DES/DES)"),
     (
         "64 位分组密码受 Sweet32 生日攻击影响，长期会话可在数小时内泄露明文内容。",
         "64-bit block ciphers are vulnerable to the Sweet32 birthday attack; long-lived sessions can leak plaintext within hours.",
     ),
     ("握手探测确认服务器接受了 64 位分组密码套件：{}",
      "Handshake probe confirmed the server accepts 64-bit block cipher suites: {}"),
-    ("禁用 3DES 和 DES 套件，改用 AES-GCM 或 ChaCha20-Poly1305。",
-     "Disable 3DES and DES suites and use AES-GCM or ChaCha20-Poly1305 instead."),
     // ---- 密钥交换类发现 ----
-    ("接受无前向保密的静态 RSA 密钥交换", "Accepts static RSA key exchange without forward secrecy"),
-    (
-        "静态 RSA 密钥交换不具备前向保密性：服务器私钥一旦泄露，历史流量可被完整解密。",
-        "Static RSA key exchange has no forward secrecy: once the server private key leaks, historical traffic can be fully decrypted.",
-    ),
-    ("握手探测确认服务器接受了静态 RSA 密钥交换套件：{}",
-     "Handshake probe confirmed the server accepts static RSA key-exchange suites: {}"),
     ("仅保留 ECDHE/DHE 密钥交换套件以启用前向保密。",
      "Keep only ECDHE/DHE key-exchange suites to enable forward secrecy."),
     // ---- 评分与建议 ----
@@ -234,14 +228,267 @@ pub const EN_TOOLS: &[(&str, &str)] = &[
      "SSL/TLS configuration needs improvement; security risks present."),
     ("SSL/TLS 配置存在严重安全风险，需要立即修复。",
      "SSL/TLS configuration has serious security risks and needs immediate remediation."),
+    ("存在 Heartbleed 心跳内存泄露漏洞", "Vulnerable to the Heartbleed heartbeat memory disclosure"),
     (
-        "启用 HSTS：Strict-Transport-Security: max-age=31536000; includeSubDomains; preload",
-        "Enable HSTS: Strict-Transport-Security: max-age=31536000; includeSubDomains; preload",
+        "服务器的心跳（RFC 6520）实现未校验载荷长度：声明 16384 字节却只发送 0 字节时，会把进程内存原样回显，可泄露私钥、会话票据与明文请求。",
+        "The server's heartbeat (RFC 6520) implementation does not validate the payload length: when 16384 bytes are declared but 0 are sent, it echoes process memory as-is, potentially leaking private keys, session tickets and plaintext requests.",
     ),
     (
-        "配置 OCSP Stapling 提高证书验证性能：ssl_stapling on; ssl_stapling_verify on;",
-        "Configure OCSP Stapling to improve certificate validation performance: ssl_stapling on; ssl_stapling_verify on;",
+        "心跳请求声明 {} 字节载荷但实际携带 0 字节，服务器回显了 {} 字节内存数据",
+        "A heartbeat request declared a {}-byte payload but carried 0 bytes; the server echoed {} bytes of memory",
     ),
-    ("仅启用 TLS 1.2 和 TLS 1.3，禁用 SSL 2.0/3.0 与 TLS 1.0/1.1。",
-     "Enable only TLS 1.2 and TLS 1.3; disable SSL 2.0/3.0 and TLS 1.0/1.1."),
+    ("TLS 心跳扩展实现", "TLS heartbeat extension implementation"),
+    (
+        "立即升级 OpenSSL 到 1.0.1g 及以上（或发行版的安全补丁版本）并重启服务；升级前应视同私钥已泄露，升级后轮换私钥并重新签发证书。",
+        "Upgrade OpenSSL to 1.0.1g or later (or your distribution's patched build) immediately and restart the service; treat the private key as compromised until upgraded, then rotate it and reissue the certificate.",
+    ),
+    ("Heartbleed 心跳回显", "Heartbleed heartbeat echo"),
+    ("服务器回显了 {} 字节内存数据", "The server echoed {} bytes of memory"),
+    (
+        "发送超长声明的心跳请求后，服务器未回显数据",
+        "The server did not echo any data in response to an oversized-length heartbeat request",
+    ),
+    (
+        "服务器未启用 TLS 1.2 及以下版本，不受该漏洞影响",
+        "TLS 1.2 and below are not enabled, so the server is not affected by this vulnerability",
+    ),
+    ("不支持安全重协商（RFC 5746）", "Secure renegotiation not supported (RFC 5746)"),
+    (
+        "服务器未回应 renegotiation_info 扩展，表明其未实现 RFC 5746 的重协商绑定。中间人可借协议降级触发不安全的重协商，向 HTTPS 会话注入明文前缀。",
+        "The server did not echo the renegotiation_info extension, indicating it does not implement the RFC 5746 renegotiation binding. A man-in-the-middle can trigger insecure renegotiation via protocol downgrade and inject a plaintext prefix into the HTTPS session.",
+    ),
+    (
+        "ClientHello 携带空的 renegotiation_info 扩展，服务器 ServerHello 未回应该扩展",
+        "ClientHello carried an empty renegotiation_info extension; the server's ServerHello did not echo it",
+    ),
+    ("TLS 重协商", "TLS renegotiation"),
+    (
+        "升级 TLS 库到支持 RFC 5746 的版本；无法升级时彻底禁用重协商（OpenSSL 1.1.1+ 默认禁止服务器侧重协商，旧版本可用 SSL_OP_NO_RENEGOTIATION 选项）。",
+        "Upgrade the TLS library to a version that supports RFC 5746; if that is impossible, disable renegotiation entirely (OpenSSL 1.1.1+ forbids server-side renegotiation by default; older versions can use the SSL_OP_NO_RENEGOTIATION option).",
+    ),
+    ("安全重协商 (RFC 5746)", "Secure renegotiation (RFC 5746)"),
+    (
+        "ServerHello 回应了 renegotiation_info 扩展",
+        "ServerHello echoed the renegotiation_info extension",
+    ),
+    (
+        "ServerHello 未回应 renegotiation_info 扩展",
+        "ServerHello did not echo the renegotiation_info extension",
+    ),
+    ("TLS 1.3 不存在重协商机制", "TLS 1.3 has no renegotiation mechanism"),
+    ("未能获取 ServerHello，无法判定", "ServerHello could not be obtained; undetermined"),
+    (
+        "向服务器发送 TLS 1.1 握手探测，服务器精确协商 TLS 1.1，且接受 CBC 模式套件（Lucky13 时序攻击前提）：{}",
+        "Sent a TLS 1.1 handshake probe; the server negotiated exactly TLS 1.1 and accepts CBC suites (Lucky13 timing-attack prerequisite): {}",
+    ),
+    ("未启用 TLS 1.3", "TLS 1.3 is not enabled"),
+    (
+        "TLS 1.3 提供更快的握手、强制前向保密，并移除了 CBC 与静态密钥交换等遗留特性；SSL Labs 自 2025 年 5 月起对不支持 TLS 1.3 的服务器给出警告，并把评级上限设为 A-。",
+        "TLS 1.3 offers a faster handshake, mandates forward secrecy, and removes legacy features such as CBC and static key exchange; since May 2025 SSL Labs warns about servers without TLS 1.3 and caps the grade at A-.",
+    ),
+    ("握手探测确认服务器未协商 TLS 1.3", "Handshake probing confirmed the server does not negotiate TLS 1.3"),
+    (
+        "启用 TLS 1.3：OpenSSL ≥ 1.1.1 的服务器在协议列表中加入 TLSv1.3（Nginx：ssl_protocols TLSv1.2 TLSv1.3）。",
+        "Enable TLS 1.3: add TLSv1.3 to the protocol list on servers with OpenSSL 1.1.1 or later (Nginx: ssl_protocols TLSv1.2 TLSv1.3).",
+    ),
+    ("TLS 1.3 支持", "TLS 1.3 support"),
+    ("服务器支持 TLS 1.3", "The server supports TLS 1.3"),
+    ("服务器不支持 TLS 1.3", "The server does not support TLS 1.3"),
+    ("TLS 压缩", "TLS compression"),
+    (
+        "出口级套件使用 40/56 位对称密钥或 512 位 DH 参数，可被现代算力实时破解，是 FREAK 和 Logjam 攻击的前提。",
+        "Export-grade suites use 40/56-bit symmetric keys or 512-bit DH parameters that can be broken in real time by modern hardware, enabling FREAK and Logjam attacks.",
+    ),
+    ("接受单重 DES 加密套件", "Accepts single-DES cipher suites"),
+    (
+        "单重 DES 仅 56 位有效密钥，可在数小时内被穷举破解，RFC 7525 要求禁止协商；64 位分组同样受 Sweet32 影响。",
+        "Single DES has only a 56-bit effective key and can be brute-forced within hours; RFC 7525 forbids negotiating it, and its 64-bit block size is also exposed to Sweet32.",
+    ),
+    (
+        "握手探测确认服务器接受了单重 DES 套件：{}",
+        "Handshake probe confirmed the server accepts single-DES suites: {}",
+    ),
+    (
+        "禁用所有单重 DES 套件，改用 AES-GCM 或 ChaCha20-Poly1305。",
+        "Disable all single-DES suites and use AES-GCM or ChaCha20-Poly1305 instead.",
+    ),
+    ("接受 64 位分组密码（3DES/IDEA）", "Accepts 64-bit block ciphers (3DES/IDEA)"),
+    (
+        "禁用 3DES 和 IDEA 套件，改用 AES-GCM 或 ChaCha20-Poly1305。",
+        "Disable 3DES and IDEA suites and use AES-GCM or ChaCha20-Poly1305 instead.",
+    ),
+    ("未提供 AEAD 认证加密套件", "No AEAD authenticated encryption suites offered"),
+    (
+        "服务器未启用任何 AEAD 套件（AES-GCM / ChaCha20-Poly1305 / AES-CCM），只能依赖 CBC 或流密码与 MAC 的组合，缺少认证加密保护。",
+        "The server enables no AEAD suite (AES-GCM / ChaCha20-Poly1305 / AES-CCM) and relies only on CBC or stream ciphers combined with a MAC, lacking authenticated encryption.",
+    ),
+    ("握手探测到的全部套件均非 AEAD：{}", "Every suite found by handshake probing is non-AEAD: {}"),
+    (
+        "优先启用 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256、TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 等 AEAD 套件。",
+        "Enable AEAD suites such as TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 and TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256.",
+    ),
+    ("AEAD 认证加密套件", "AEAD authenticated encryption suites"),
+    ("已提供 AEAD 认证加密套件", "AEAD authenticated encryption suites are offered"),
+    ("未提供任何 AEAD 认证加密套件", "No AEAD authenticated encryption suites offered"),
+    ("接受无前向保密的静态密钥交换", "Accepts static key exchange without forward secrecy"),
+    (
+        "静态密钥交换不具备前向保密性：服务器私钥一旦泄露，历史流量可被完整解密。",
+        "Static key exchange has no forward secrecy: once the server private key leaks, historical traffic can be fully decrypted.",
+    ),
+    (
+        "握手探测确认服务器接受了静态密钥交换套件：{}",
+        "Handshake probe confirmed the server accepts static key-exchange suites: {}",
+    ),
+    ("前向保密", "Forward secrecy"),
+    ("全部套件均使用临时密钥交换", "All suites use ephemeral key exchange"),
+    ("接受静态密钥交换套件：", "Accepts static key-exchange suites: "),
+    ("接受匿名密钥交换套件：", "Accepts anonymous key-exchange suites: "),
+    ("未枚举到任何加密套件", "No cipher suites were enumerated"),
+    ("使用不安全的 DH 参数（< 1024 位）", "Insecure DH parameters (< 1024 bits)"),
+    ("使用弱 DH 参数（< 2048 位）", "Weak DH parameters (< 2048 bits)"),
+    (
+        "DHE 握手中服务器提供的 DH 素数 p 仅 {} 位，低于 RFC 7919 要求的 2048 位下限；Logjam 攻击可对被广泛复用的素数做预计算后解密会话。",
+        "The DH prime p offered by the server in the DHE handshake is only {} bits, below the 2048-bit minimum required by RFC 7919; the Logjam attack can precompute against widely reused primes and decrypt sessions.",
+    ),
+    (
+        "套件 {} 的 ServerKeyExchange 中 DH 素数 p 为 {} 位",
+        "The ServerKeyExchange for suite {} carries a DH prime p of {} bits",
+    ),
+    ("DH 参数 {} 位", "DH parameters: {} bits"),
+    (
+        "把 dhparam 配置替换为 RFC 7919 的 ffdhe2048 及以上标准群组，或移除 DHE 套件、仅保留 ECDHE。",
+        "Replace the dhparam configuration with a standard group of ffdhe2048 or stronger from RFC 7919, or remove DHE suites and keep only ECDHE.",
+    ),
+    ("DH 参数强度", "DH parameter strength"),
+    ("DH 素数 {} 位", "DH prime: {} bits"),
+    (
+        "服务器支持 DHE，但未能解析 DH 参数",
+        "The server supports DHE, but its DH parameters could not be parsed",
+    ),
+    ("未启用 DHE 密钥交换", "DHE key exchange is not enabled"),
+    ("未启用 HSTS", "HSTS is not enabled"),
+    (
+        "HTTPS 响应未返回 Strict-Transport-Security 头，浏览器不会强制使用 HTTPS，用户误输 http:// 或首次访问时可被 SSL 剥离攻击降级；SSL Labs 自 2025 年 5 月起对此给出警告并把评级设为 A-。",
+        "The HTTPS response returns no Strict-Transport-Security header, so browsers will not enforce HTTPS and users who type http:// or visit for the first time can be downgraded by SSL stripping attacks; since May 2025 SSL Labs warns about this and sets the grade to A-.",
+    ),
+    (
+        "HTTPS 响应未包含 Strict-Transport-Security 头",
+        "The HTTPS response contains no Strict-Transport-Security header",
+    ),
+    (
+        "在 HTTPS 响应中启用 HSTS：Strict-Transport-Security: max-age=31536000; includeSubDomains; preload（确认全站支持 HTTPS 后再加 includeSubDomains 与 preload）。",
+        "Enable HSTS in HTTPS responses: Strict-Transport-Security: max-age=31536000; includeSubDomains; preload (add includeSubDomains and preload only after confirming the whole site works over HTTPS).",
+    ),
+    ("HSTS 配置无效", "HSTS configuration is invalid"),
+    (
+        "Strict-Transport-Security 头缺少可解析的 max-age 指令，按 RFC 6797 该头无效，浏览器不会强制使用 HTTPS。",
+        "The Strict-Transport-Security header has no parseable max-age directive; per RFC 6797 the header is invalid and browsers will not enforce HTTPS.",
+    ),
+    (
+        "Strict-Transport-Security 头缺少可解析的 max-age 指令",
+        "The Strict-Transport-Security header has no parseable max-age directive",
+    ),
+    (
+        "在 Strict-Transport-Security 头中补充有效的 max-age 指令，建议 max-age=31536000。",
+        "Add a valid max-age directive to the Strict-Transport-Security header; max-age=31536000 is recommended.",
+    ),
+    ("HSTS 策略", "HSTS policy"),
+    ("未获取到 HTTPS 响应，无法判定", "No HTTPS response was obtained; undetermined"),
+    (
+        "HSTS 的 max-age 不足 6 个月，建议提高到 15552000 秒以上以满足 A+ 评级要求。",
+        "The HSTS max-age is under 6 months; raise it to at least 15552000 seconds to meet the A+ rating requirement.",
+    ),
+    ("HSTS max-age 不足 6 个月，未获 A+", "HSTS max-age is under 6 months; A+ not awarded"),
+    ("未能确认 HSTS 配置，未获 A+", "HSTS configuration could not be confirmed; A+ not awarded"),
+    ("；", "; "),
+    (
+        "在兼容性允许的前提下移除 CBC 套件，消除 BEAST / Lucky13 类时序攻击面。",
+        "Remove CBC suites where compatibility allows, eliminating the BEAST / Lucky13 timing-attack surface.",
+    ),
+    ("未能完成 TLS 握手探测，无法判定", "The TLS handshake probe could not be completed; undetermined"),
+    ("证书解析失败: {}", "Certificate parsing failed: {}"),
+    ("证书将于 {} 生效", "Certificate becomes valid on {}"),
+    (
+        "尚未生效的证书会导致所有现代浏览器直接拒绝连接。",
+        "A certificate that is not yet valid is rejected outright by all modern browsers.",
+    ),
+    ("有效期自 {}", "Valid from {}"),
+    (
+        "检查服务器时间与证书有效期配置；如为误签发请更换为已生效的证书。",
+        "Check the server clock and the certificate validity dates; if it was issued in error, replace it with a certificate that is already valid.",
+    ),
+    ("证书密钥可被破解", "Certificate key can be broken"),
+    ("证书链中存在已过期的证书", "A certificate in the chain has expired"),
+    (
+        "链上任一证书过期都会使整条链的签名验证失败，浏览器将直接拒绝连接。",
+        "An expired certificate anywhere in the chain breaks signature validation for the whole chain, and browsers reject the connection outright.",
+    ),
+    ("CA 证书 {} 已于 {} 过期", "CA certificate {} expired on {}"),
+    (
+        "更新中间证书为该 CA 的有效版本，并检查证书链是否被缓存或拼装出错；自建 CA 需重新签发。",
+        "Replace the intermediate with a currently valid one from that CA, and check whether the chain is stale from caching or was assembled incorrectly; reissue if the CA is your own.",
+    ),
+    ("证书链中存在尚未生效的证书", "A certificate in the chain is not yet valid"),
+    (
+        "链上任一证书未生效都会使整条链的签名验证失败，浏览器将直接拒绝连接。",
+        "A not-yet-valid certificate anywhere in the chain breaks signature validation for the whole chain, and browsers reject the connection outright.",
+    ),
+    ("CA 证书 {} 将于 {} 生效", "CA certificate {} becomes valid on {}"),
+    (
+        "检查服务器时间是否准确，并更换为已生效的中间证书。",
+        "Check that the server clock is correct, and replace the intermediate with one that is already valid.",
+    ),
+    (
+        "被吊销的证书已被签发机构宣告失效（私钥泄露或签发错误），浏览器会直接拒绝连接。",
+        "A revoked certificate has been declared invalid by its issuer (compromised key or mis-issuance), and browsers reject the connection outright.",
+    ),
+    (
+        "立即更换为未被吊销的新证书，并排查私钥是否泄露。",
+        "Replace it immediately with a new, non-revoked certificate and investigate whether the private key was compromised.",
+    ),
+    ("证书签名无效", "Certificate signature is invalid"),
+    (
+        "证书的签名无法用其颁发者的公钥验证，说明证书被篡改、损坏或与链上证书不匹配，浏览器会直接拒绝连接。",
+        "The certificate's signature cannot be verified with its issuer's public key, meaning it was tampered with, corrupted, or does not match the chain; browsers reject the connection outright.",
+    ),
+    (
+        "重新签发证书，并确保服务器按「终端证书 → 中间证书」的顺序发送完整且未被改写的证书链。",
+        "Reissue the certificate and make sure the server sends a complete, unmodified chain in leaf to intermediate order.",
+    ),
+    ("证书链中存在使用弱签名算法的 CA 证书", "A CA certificate in the chain uses a weak signature algorithm"),
+    (
+        "链上 CA 证书使用 MD5 或 SHA-1 签名，现代浏览器与验证库拒绝接受，会使整条链失去可信。",
+        "A CA certificate in the chain is signed with MD5 or SHA-1, which modern browsers and validation libraries reject, making the whole chain untrusted.",
+    ),
+    ("CA 证书 {} 使用 {} 签名", "CA certificate {} is signed with {}"),
+    (
+        "更换为 CA 使用 SHA-256 及以上算法签发的中间证书，或改用其他受信任 CA。",
+        "Replace the intermediate with one the CA signed using SHA-256 or stronger, or switch to another trusted CA.",
+    ),
+    (
+        "标准证书验证未通过，浏览器会直接拒绝连接。",
+        "Standard certificate validation failed, and browsers reject the connection outright.",
+    ),
+    (
+        "根据验证错误信息排查证书链配置。",
+        "Troubleshoot the certificate chain configuration based on the validation error.",
+    ),
+    ("证书用途不含服务器认证", "Certificate purpose does not include server authentication"),
+    (
+        "证书的 Extended Key Usage 扩展未声明 serverAuth，浏览器拒绝将其用于 TLS 服务器认证。",
+        "The certificate's Extended Key Usage extension does not declare serverAuth, so browsers refuse to use it for TLS server authentication.",
+    ),
+    (
+        "更换为包含 serverAuth 用途（或不带 EKU 扩展）的服务器证书。",
+        "Replace it with a server certificate that includes the serverAuth purpose (or omits the EKU extension).",
+    ),
+    ("TLS 握手签名验证失败", "TLS handshake signature verification failed"),
+    (
+        "服务器对握手的签名无法用其证书公钥验证，连接可能被中间人劫持或服务器配置损坏。",
+        "The server's handshake signature cannot be verified with its certificate's public key; the connection may be intercepted by a man-in-the-middle or the server configuration is broken.",
+    ),
+    (
+        "检查服务器证书与私钥是否匹配、是否配置了错误的证书链；必要时重新签发并部署。",
+        "Check that the server certificate and private key match and that the wrong chain is not configured; reissue and redeploy if necessary.",
+    ),
 ];

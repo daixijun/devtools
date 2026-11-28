@@ -131,15 +131,19 @@
 
 ### 在线 SSL 检测
 
-输入域名在线检测（需要网络），结果分 6 个标签页：
+输入域名或 URL 在线检测（需要网络；粘贴 URL 时自动提取主机名，剥离协议、路径、查询与端口）。探测基于真实握手：主连接走 rustls；服务器配置过旧（只支持 3DES/RC4/静态 RSA 等）被 rustls 拒绝时，回退到原始 ClientHello 读取证书链并离线验证，弱配置服务器同样给出完整诊断。结果分 6 个标签页：
 
-- **概览**：域名/服务器 IP/服务器版本、安全评分（x/100）、SSL Labs 等级、HTTP/2 与 ALPN 支持；
-- **证书信息 / 证书链**：各级证书详情、链完整性、信任锚与校验错误；
-- **加密套件**：协议支持与服务器套件顺序；
-- **CVE 漏洞**：按严重级别（CRITICAL/HIGH/MEDIUM/LOW）筛选；
-- **安全评估**：证书/协议/密钥交换/加密强度分项评分与加固建议。
+- **概览**：域名/服务器 IP/服务器版本、安全评分（x/100）、SSL Labs 等级、支持的协议版本、HTTP/2 / HTTP/3 / SPDY / ALPN、HSTS（max-age、includeSubDomains、preload）与 OCSP 装订观测；
+- **证书信息 / 证书链**：各级证书详情、链完整性、信任锚与校验错误；签名算法（MD5/SHA-1）、公钥强度、生效时间等证书缺陷单列；
+- **加密套件**：按 IANA 注册表逐版本枚举服务器实际接受的套件（含匿名/EXPORT/NULL 等历史套件）；
+- **CVE 漏洞**：按严重级别（CRITICAL/HIGH/MEDIUM/LOW）筛选，每项附观测证据与等级封顶；只收录可由远程握手证据确认的发现（Heartbleed、不安全重协商、弱 DH 参数、弱套件、证书缺陷与信任链失败等），依赖服务器软件版本的漏洞（如 CCS 注入）不在此列；
+- **安全评估**：证书/协议/密钥交换/加密强度分项评分、安全策略检查项（Heartbleed/重协商/DH 参数/TLS 1.3/前向保密/AEAD/HSTS 的通过情况）与加固建议。
 
-最近检测的域名（最多 10 个）本地保存，可点击重查。
+专项探测：RFC 6520 心跳回显（Heartbleed，只判定是否回显超长数据，不读取泄露内容）、RFC 5746 安全重协商、DHE ServerKeyExchange 的 DH 参数位长（Logjam）、HSTS 与 OCSP 装订。
+
+评级对齐 SSL Labs 2009r：等级取加权分与发现项封顶中的较小值；A+ 要求 HSTS 有效且 max-age ≥ 6 个月，未启用 HSTS 最高 A-，不支持 TLS 1.3 最高 A-。
+
+最近检测的域名（最多 10 个）本地保存，可点击重查。实网冒烟测试默认检测 github.com，可用 `SSL_CHECK_DOMAIN=<host> cargo test --lib smoke_check_real_domain -- --ignored --nocapture` 指定目标。
 
 ---
 

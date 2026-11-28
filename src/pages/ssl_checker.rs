@@ -9,12 +9,15 @@
 //! 参考资料链接仅展示为文本。
 
 use devtools::i18n::t;
-use devtools::tools::ssl_checker::{CertificateChainNode, SecurityVulnerability, SslInfo};
+use devtools::tools::ssl_checker::{
+    is_valid_domain, normalize_domain_input, CertificateChainNode, HstsInfo, SecurityCheck,
+    SecurityVulnerability, SslInfo,
+};
 use futures::StreamExt as _;
 use gpui::{
-    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Div, Entity, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, AnyElement, App, AppContext as _, Context, Div, Entity,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -212,16 +215,24 @@ impl SslChecker {
         if self.loading {
             return; // 检测进行中：Enter / 最近记录不重复触发
         }
-        let domain = self.domain_input.read(cx).value().trim().to_string();
-        if domain.is_empty() {
+        let raw = self.domain_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
             self.error = Some(t("请输入域名").to_string());
             cx.notify();
             return;
         }
+        // 接受 URL 粘贴（https://host/path）：提取主机名后再校验，并把规范化
+        // 结果回写输入框，让用户看到实际检测的目标
+        let domain = normalize_domain_input(&raw);
         if !is_valid_domain(&domain) {
             self.error = Some(t("请输入有效的域名格式").to_string());
             cx.notify();
             return;
+        }
+        if domain != raw {
+            self.domain_input.update(cx, |state, cx| {
+                state.set_value(domain.clone(), window, cx);
+            });
         }
 
         self.loading = true;
@@ -663,6 +674,19 @@ impl SslChecker {
                 right_rows.push(kv_row_value(t("ALPN 协议"), badges, cx));
             }
         }
+
+        // 安全策略观测：HSTS 是评级项（缺失封顶 A-、A+ 准入门槛）；
+        // OCSP 装订只作信息展示——未装订不是缺陷（部分 CA 已不再提供 OCSP）
+        right_rows.push(kv_row_value(
+            t("HSTS"),
+            hsts_value(info.hsts.as_ref(), cx),
+            cx,
+        ));
+        right_rows.push(kv_row_value(
+            t("OCSP 装订"),
+            observed_value(info.ocsp_stapling, t("已装订"), t("未装订"), cx),
+            cx,
+        ));
 
         if let Some(cert) = &info.certificate {
             right_rows.push(ui::info_row(
@@ -1420,7 +1444,7 @@ impl SslChecker {
             .child(ui::card_header(t("检测总结"), cx))
             .child(summary_grid)
             .child(ui::hint_text(
-                t("ℹ️ 本列表仅包含可通过远程握手证据确认的安全发现。依赖服务器软件版本的漏洞（如 Heartbleed/CVE-2014-0160）无法远程可靠判定，不在列表中，请以服务器软件补丁状态为准。"),
+                t("ℹ️ 本列表仅包含可通过远程握手证据确认的安全发现：除协议、套件与证书外，还含 Heartbleed 心跳回显、安全重协商与 DH 参数强度的专项探测。依赖服务器软件版本的漏洞（如 CCS 注入/CVE-2014-0224、各类 Padding Oracle）无法远程可靠判定，不在列表中，请以服务器软件补丁状态为准。"),
                 cx,
             ));
 
@@ -1613,12 +1637,51 @@ impl SslChecker {
                 }
                 total = total.child(cells);
                 total = total.child(ui::hint_text(
-                    t("加权权重：证书 30% / 协议 30% / 密钥交换 30% / 套件强度 10%；总分取各类别加权分与封顶上限中的较小值，每个问题只封顶一次。"),
+                    t("加权权重：证书 30% / 协议 30% / 密钥交换 30% / 套件强度 10%；总分取各类别加权分与封顶上限中的较小值，每个问题只封顶一次。A+ 评级另需启用 HSTS 且 max-age 不少于 6 个月。"),
+                    cx,
+                ));
+                total = total.child(ui::hint_text(
+                    &format!("{} {}", t("评分说明:"), rating.details),
                     cx,
                 ));
             }
 
             page = page.child(ui::card(cx).child(total));
+        }
+
+        // 安全策略检查清单：通过项同样展示——用户需要知道哪些已经检查、没有问题
+        if let Some(checks) = info
+            .security_checks
+            .as_ref()
+            .filter(|checks| !checks.is_empty())
+        {
+            let graded: Vec<&SecurityCheck> = checks
+                .iter()
+                .filter(|check| check.status == "pass" || check.status == "fail")
+                .collect();
+            let title = if graded.is_empty() {
+                t("安全策略检查项").to_string()
+            } else {
+                format!(
+                    "{} ({}/{})",
+                    t("安全策略检查项"),
+                    graded.iter().filter(|check| check.status == "pass").count(),
+                    graded.len()
+                )
+            };
+            let mut rows = div().flex().flex_col();
+            for check in checks {
+                rows = rows.child(check_row(check, cx));
+            }
+            page = page.child(
+                ui::card(cx)
+                    .child(ui::card_header(&title, cx))
+                    .child(rows)
+                    .child(ui::hint_text(
+                        t("未能判定表示该项探测没有拿到结论（如握手被拒绝），不计入通过率；不适用表示服务器未启用对应机制。"),
+                        cx,
+                    )),
+            );
         }
 
         // 等级封顶原因（applied_caps：finding → cap + reason）
@@ -1786,37 +1849,101 @@ fn support_row(label: &str, supported: Option<bool>, cx: &App) -> Div {
         .child(div().flex_1().child(value))
 }
 
+/// 观测值徽章（仅信息展示，不是缺陷判定）：true 绿色、false 灰色、None 显示 -。
+fn observed_value(
+    observed: Option<bool>,
+    yes: &'static str,
+    no: &'static str,
+    cx: &App,
+) -> AnyElement {
+    let muted = cx.theme().colors.muted_foreground;
+    let (text, tone) = match observed {
+        Some(true) => (yes, Tone::Success),
+        Some(false) => (no, Tone::Muted),
+        None => {
+            return div()
+                .text_size(px(12.))
+                .text_color(muted)
+                .child("-")
+                .into_any_element()
+        }
+    };
+    ui::badge(text, tone_color(tone, cx)).into_any_element()
+}
+
+/// HSTS 观测：有效策略展示 max-age 与指令（绿）、未启用或无效为红、未取到响应显示 -。
+fn hsts_value(hsts: Option<&HstsInfo>, cx: &App) -> AnyElement {
+    let muted = cx.theme().colors.muted_foreground;
+    let badge = |text: String, tone| ui::badge(&text, tone_color(tone, cx)).into_any_element();
+    match hsts {
+        Some(info) if info.is_valid() => {
+            let mut text = format!("max-age={}", info.max_age.unwrap_or_default());
+            if info.include_sub_domains {
+                text.push_str("; includeSubDomains");
+            }
+            if info.preload {
+                text.push_str("; preload");
+            }
+            badge(text, Tone::Success)
+        }
+        Some(info) if info.present => badge(t("配置无效").to_string(), Tone::Danger),
+        Some(_) => badge(t("未启用").to_string(), Tone::Danger),
+        None => div()
+            .text_size(px(12.))
+            .text_color(muted)
+            .child("-")
+            .into_any_element(),
+    }
+}
+
+/// 安全策略检查项一行：状态标记 + 名称在左，观测细节（muted）在右。
+fn check_row(check: &SecurityCheck, cx: &App) -> Div {
+    let theme = cx.theme().clone();
+    let (mark, tone) = match check.status.as_str() {
+        "pass" => ("✓", Tone::Success),
+        "fail" => ("✗", Tone::Danger),
+        "na" => ("—", Tone::Muted),
+        _ => ("?", Tone::Warning),
+    };
+    div()
+        .flex()
+        .items_start()
+        .gap_3()
+        .py_1()
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .w(px(14.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tone_color(tone, cx))
+                        .child(mark.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.colors.foreground)
+                        .child(check.name.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(12.))
+                .text_color(theme.colors.muted_foreground)
+                .child(check.detail.clone()),
+        )
+}
+
 // ---------------------------------------------------------------------------
 // 数据辅助
 // ---------------------------------------------------------------------------
-
-/// 域名校验（多段、每段字母数字与中划线、不以 - 开头/结尾、总长 ≤ 253）。
-fn is_valid_domain(domain: &str) -> bool {
-    let d = domain.trim().to_lowercase();
-    if d.is_empty() || d.len() > 253 {
-        return false;
-    }
-    let labels: Vec<&str> = d.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    for label in &labels {
-        if label.is_empty() || label.len() > 63 {
-            return false;
-        }
-        let bytes = label.as_bytes();
-        if !bytes[0].is_ascii_alphanumeric() || !bytes[label.len() - 1].is_ascii_alphanumeric() {
-            return false;
-        }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return false;
-        }
-    }
-    true
-}
 
 /// SSL 2.0 / 3.0（已废止）与 TLS 1.0 / 1.1（已弃用，含变体写法）视为不安全版本。
 fn is_deprecated_version(version: &str) -> bool {
@@ -1903,6 +2030,8 @@ fn category_label(category: &str) -> String {
         "cipher" => t("加密套件").to_string(),
         "certificate" => t("证书").to_string(),
         "key-exchange" => t("密钥交换").to_string(),
+        "handshake" => t("握手").to_string(),
+        "policy" => t("安全策略").to_string(),
         other => other.to_string(),
     }
 }
