@@ -124,6 +124,14 @@ pub const EN_PAGES_JWT: &[(&str, &str)] = &[
     (". 匹配换行 (s)", ". matches newline (s)"),
     ("非贪婪模式 (U)", "Non-greedy (U)"),
     ("Unicode 支持", "Unicode support"),
+    (
+        "近似仿真；始终按 Unicode 处理",
+        "Approximation; always treats input as Unicode",
+    ),
+    (
+        "近似仿真；始终按 Unicode 处理；不支持非贪婪 (U) 标志",
+        "Approximation; always Unicode; does not support the non-greedy (U) flag",
+    ),
     ("正则引擎", "Regex engine"),
     ("操作模式", "Operation mode"),
     ("正则标志", "Regex flags"),
@@ -137,10 +145,12 @@ pub const EN_PAGES_JWT: &[(&str, &str)] = &[
     ),
     ("没有找到匹配项", "No matches found"),
     ("匹配 ", "Match "),
-    ("位置", "Position"),
+    ("字节位置", "Byte offset"),
     ("组", "Group"),
     ("(未匹配)", "(no match)"),
     ("匹配详情：", "Match details:"),
+    ("结果过多，仅显示前", "Too many results; showing the first"),
+    ("匹配失败", "Match failed"),
     (
         "输入正则表达式与替换文本后点击「执行替换」查看结果",
         "Enter a regular expression and the replacement text, then click \"Replace\" to see the results",

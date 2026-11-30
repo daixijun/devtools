@@ -165,8 +165,8 @@ pub const EN_REGISTRY: &[(&str, &str)] = &[
     // ---- developer 开发工具 ----
     ("正则表达式测试器", "Regex Tester"),
     (
-        "正则表达式在线测试工具，实时匹配高亮并显示捕获组结果",
-        "Test regular expressions with live match highlighting and capture groups",
+        "正则表达式测试工具，支持多引擎匹配与捕获组结果展示",
+        "Regular expression tester with multiple engines and capture group results",
     ),
     // ---- time 时间工具 ----
     ("时间戳转换", "Timestamp Converter"),

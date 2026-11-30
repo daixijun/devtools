@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use devtools::i18n::t;
 use devtools::tools::regex_tester::{
-    replace_regex, test_regex, validate_regex, RegexFlags, RegexReplaceResult, RegexTestResult,
+    engine_supports_swap_greed, engine_supports_unicode, replace_regex, test_regex, validate_regex,
+    RegexFlags, RegexReplaceResult, RegexTestResult, MAX_TEST_MATCHES,
 };
 use futures::StreamExt as _;
 use gpui::{
@@ -59,6 +60,8 @@ pub struct RegexTester {
     pattern_valid: Option<bool>,
     /// 防抖序列号：过期验证结果直接丢弃。
     validate_seq: u64,
+    /// 运行序列号：配置变化或新请求会让在途的测试/替换结果作废。
+    run_seq: u64,
     loading: bool,
     error: Option<String>,
 }
@@ -88,6 +91,7 @@ impl RegexTester {
             replace_result: None,
             pattern_valid: None,
             validate_seq: 0,
+            run_seq: 0,
             loading: false,
             error: None,
         };
@@ -98,6 +102,7 @@ impl RegexTester {
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.invalidate_results(cx);
                     this.schedule_validate(window, cx);
                 }
             },
@@ -105,6 +110,16 @@ impl RegexTester {
         .detach();
 
         this
+    }
+
+    /// 配置变化后清空旧结果，并让在途的测试/替换请求作废。
+    fn invalidate_results(&mut self, cx: &mut Context<Self>) {
+        self.run_seq += 1;
+        self.loading = false;
+        self.test_result = None;
+        self.replace_result = None;
+        self.error = None;
+        cx.notify();
     }
 
     /// 300ms 防抖验证正则（防抖在 tokio 任务内做，过期序列号的结果回填时丢弃）。
@@ -119,10 +134,11 @@ impl RegexTester {
             return;
         }
 
+        let flags = self.flags.clone();
         let engine = self.engine.to_string();
         let mut rx = crate::core_rt::submit(cx, async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            validate_regex(pattern, engine).await
+            validate_regex(pattern, flags, engine).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let Some(result) = rx.next().await else {
@@ -150,6 +166,8 @@ impl RegexTester {
             return;
         }
 
+        self.run_seq += 1;
+        let seq = self.run_seq;
         self.loading = true;
         self.error = None;
         cx.notify();
@@ -165,6 +183,9 @@ impl RegexTester {
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(result) = rx.next().await {
                         let _ = this.update_in(cx, |this, _window, cx| {
+                            if this.run_seq != seq {
+                                return;
+                            }
                             this.loading = false;
                             match result {
                                 Ok(r) => this.test_result = Some(r),
@@ -188,6 +209,9 @@ impl RegexTester {
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(result) = rx.next().await {
                         let _ = this.update_in(cx, |this, _window, cx| {
+                            if this.run_seq != seq {
+                                return;
+                            }
                             this.loading = false;
                             match result {
                                 Ok(r) => this.replace_result = Some(r),
@@ -236,6 +260,15 @@ impl RegexTester {
                     .checked(self.engine == value)
                     .on_click(cx.listener(move |this, _checked: &bool, window, cx| {
                         this.engine = value;
+                        // 切到不支持某标志的引擎时回退到默认值，避免置灰的勾选框
+                        // 仍显示为选中造成误解。
+                        if !engine_supports_unicode(value) {
+                            this.flags.unicode = true;
+                        }
+                        if !engine_supports_swap_greed(value) {
+                            this.flags.swap_greed = false;
+                        }
+                        this.invalidate_results(cx);
                         this.schedule_validate(window, cx);
                     }))
             }));
@@ -312,40 +345,55 @@ impl RegexTester {
             });
 
         // 正则标志 checkbox（2 列；字段为 core RegexFlags 的 snake_case 命名）
+        let unicode_supported = engine_supports_unicode(self.engine);
+        let swap_greed_supported = engine_supports_swap_greed(self.engine);
+        // 近似引擎的能力差异合并成一行提示，避免挤压 750 高窗口的可用高度。
+        let engine_note = match self.engine {
+            "re2" | "golang" => Some(t("近似仿真；始终按 Unicode 处理")),
+            "javascript" => Some(t("近似仿真；始终按 Unicode 处理；不支持非贪婪 (U) 标志")),
+            _ => None,
+        };
         let flag_i = Checkbox::new("rt-flag-i")
             .label(t("忽略大小写 (i)"))
             .checked(self.flags.case_insensitive)
-            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.flags.case_insensitive = *checked;
-                cx.notify();
+                this.invalidate_results(cx);
+                this.schedule_validate(window, cx);
             }));
         let flag_m = Checkbox::new("rt-flag-m")
             .label(t("多行模式 (m)"))
             .checked(self.flags.multiline)
-            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.flags.multiline = *checked;
-                cx.notify();
+                this.invalidate_results(cx);
+                this.schedule_validate(window, cx);
             }));
         let flag_s = Checkbox::new("rt-flag-s")
             .label(t(". 匹配换行 (s)"))
             .checked(self.flags.dot_matches_new_line)
-            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.flags.dot_matches_new_line = *checked;
-                cx.notify();
+                this.invalidate_results(cx);
+                this.schedule_validate(window, cx);
             }));
         let flag_u = Checkbox::new("rt-flag-u")
             .label(t("非贪婪模式 (U)"))
             .checked(self.flags.swap_greed)
-            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+            .disabled(!swap_greed_supported)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.flags.swap_greed = *checked;
-                cx.notify();
+                this.invalidate_results(cx);
+                this.schedule_validate(window, cx);
             }));
         let flag_unicode = Checkbox::new("rt-flag-unicode")
             .label(t("Unicode 支持"))
             .checked(self.flags.unicode)
-            .on_click(cx.listener(|this, checked: &bool, _window, cx| {
+            .disabled(!unicode_supported)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.flags.unicode = *checked;
-                cx.notify();
+                this.invalidate_results(cx);
+                this.schedule_validate(window, cx);
             }));
 
         // 测试文本高度随模式收缩，保证页面在 750 高窗口内不滚动
@@ -358,6 +406,7 @@ impl RegexTester {
             .flex()
             .flex_col()
             .flex_1()
+            .min_w(px(0.))
             .min_h(px(0.))
             .gap_2()
             .child(
@@ -443,7 +492,8 @@ impl RegexTester {
                                     .child(flag_s)
                                     .child(flag_u)
                                     .child(flag_unicode),
-                            ),
+                            )
+                            .when_some(engine_note, |d, note| d.child(ui::hint_text(note, cx))),
                     )
                     .child(
                         ui::primary_button("rt-run", t(run_label), on_run)
@@ -485,6 +535,7 @@ impl RegexTester {
             .flex()
             .flex_col()
             .flex_1()
+            .min_w(px(0.))
             .min_h(px(0.))
             .gap_2()
             .child(
@@ -509,7 +560,7 @@ impl RegexTester {
         let theme = cx.theme().clone();
         match &self.test_result {
             None => ui::empty_hint(t("输入正则表达式与测试文本后点击「测试匹配」查看结果"), cx),
-            Some(r) if !r.is_valid => invalid_card(r.error_message.as_deref(), cx),
+            Some(r) if !r.is_valid => invalid_card(r.error_message.as_deref(), r.syntax_error, cx),
             Some(r) if r.matches.is_empty() => div()
                 .flex()
                 .w_full()
@@ -562,7 +613,7 @@ impl RegexTester {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(theme.colors.muted_foreground)
-                                        .child(format!("{}: {}-{}", t("位置"), m.start, m.end)),
+                                        .child(format!("{}: {}-{}", t("字节位置"), m.start, m.end)),
                                 ),
                         )
                         // 编号捕获组
@@ -624,6 +675,12 @@ impl RegexTester {
                             .text_color(theme.colors.foreground)
                             .child(t("匹配详情：")),
                     )
+                    .when(r.truncated, |d| {
+                        d.child(ui::hint_text(
+                            &format!("{} {}", t("结果过多，仅显示前"), MAX_TEST_MATCHES),
+                            cx,
+                        ))
+                    })
                     .child(ui::table_rows(items, cx))
             }
         }
@@ -633,7 +690,7 @@ impl RegexTester {
         let theme = cx.theme().clone();
         match &self.replace_result {
             None => ui::empty_hint(t("输入正则表达式与替换文本后点击「执行替换」查看结果"), cx),
-            Some(r) if !r.is_valid => invalid_card(r.error_message.as_deref(), cx),
+            Some(r) if !r.is_valid => invalid_card(r.error_message.as_deref(), r.syntax_error, cx),
             Some(r) => div()
                 .flex()
                 .flex_col()
@@ -661,16 +718,23 @@ impl RegexTester {
     }
 }
 
-/// 「正则表达式无效」提示（test / replace 共用；浅底同色文字，无边框）。
-fn invalid_card(error_message: Option<&str>, cx: &App) -> Div {
+/// 「正则表达式无效 / 匹配失败」提示（test / replace 共用；浅底同色文字，无边框）。
+fn invalid_card(error_message: Option<&str>, syntax_error: bool, cx: &App) -> Div {
     let theme = cx.theme().clone();
-    let mut banner = ui::rich_banner(t("正则表达式无效"), theme.colors.danger, cx)
+    let title = if syntax_error {
+        t("正则表达式无效")
+    } else {
+        t("匹配失败")
+    };
+    let mut banner = ui::rich_banner(title, theme.colors.danger, cx)
+        .w_full()
         .flex_col()
         .items_start()
         .gap_1();
     if let Some(message) = error_message {
         banner = banner.child(
             div()
+                .w_full()
                 .text_size(px(12.))
                 .text_color(theme.colors.danger)
                 .child(message.to_string()),

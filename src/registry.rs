@@ -583,7 +583,7 @@ pub const TOOLS: &[ToolDefinition] = &[
     ToolDefinition {
         id: "regextester",
         name: "正则表达式测试器",
-        description: "正则表达式在线测试工具，实时匹配高亮并显示捕获组结果",
+        description: "正则表达式测试工具，支持多引擎匹配与捕获组结果展示",
         keywords: &[
             "正则",
             "regex",
