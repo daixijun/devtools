@@ -99,7 +99,7 @@ windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
-winreg = "0.55"
+winreg = "0.56"
 # 应用内自更新：解压 zip 安装包。关默认特性剔除 bzip2/zstd/lzma 等 C 依赖，
 # 仅保留 deflate（deflate 走 flate2 rust 后端 miniz_oxide，纯 Rust）
 zip = { version = "9", default-features = false, features = ["deflate"] }
