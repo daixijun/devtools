@@ -95,7 +95,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12" }
 # Windows：逐窗口显隐（ShowWindow/SetForegroundWindow）与开机自启（注册表 Run 键）
-windows-sys = { version = "0.60", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
