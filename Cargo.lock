@@ -1557,7 +1557,7 @@ dependencies = [
  "toml 0.8.23",
  "tray-icon",
  "webpki-roots",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "winreg 0.55.0",
  "x509-parser",
  "zip",
