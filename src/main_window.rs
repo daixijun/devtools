@@ -19,7 +19,7 @@ use gpui::{
 };
 use gpui_component::{
     button::ButtonVariants as _,
-    input::{InputEvent, InputState},
+    input::{Input, InputEvent, InputState},
     ActiveTheme as _, Icon, Sizable as _,
 };
 // 完整 Lucide 图标目录在 gpui-kit-assets（gpui_component::IconName 仅含组件子集）；
@@ -552,7 +552,18 @@ impl Render for MainWindow {
             .flex()
             .flex_col()
             .bg(theme.colors.sidebar)
-            .child(div().px_3().py_3().pb_2().child(self.input.clone()))
+            // 搜索框：styled Input（前缀搜索图标 + 非空时显示清空按钮）
+            .child(
+                div().px_3().py_3().pb_2().child(
+                    Input::new(&self.input)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .xsmall()
+                                .text_color(theme.colors.muted_foreground),
+                        )
+                        .cleanable(true),
+                ),
+            )
             .child(
                 div()
                     .id("sidebar-list")
