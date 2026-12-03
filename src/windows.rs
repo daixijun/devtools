@@ -137,31 +137,30 @@ pub fn hide_main(cx: &mut App) {
     let _ = handle.update(cx, |_, window, _| window_ctl::hide(window));
 }
 
-/// 关闭全部窗口并以可见状态重建主窗口（语言切换热生效）。
+/// 语言切换后的原地刷新：不销毁重建窗口（拆窗时机落在 CA 事务提交中会
+/// 触发 AppKit TouchBar KVO 观察异常并 abort，见 2026-12-03 崩溃报告）。
 ///
-/// 主窗口视图与设置实体随窗口销毁，新建窗口以新语言渲染全部文案；
-/// 托盘菜单与应用菜单由调用方（settings 语言切换）先行刷新。
-pub fn reopen_all(cx: &mut App) {
-    let mut to_close = Vec::new();
-    {
-        let wm = cx.global_mut::<WindowManager>();
-        if let Some(handle) = wm.main.take() {
-            to_close.push(handle);
-        }
-        wm.main_view = None;
-        if let Some(handle) = wm.about.take() {
-            to_close.push(handle);
-        }
-        if let Some(handle) = wm.update.take() {
-            to_close.push(handle);
-        }
-        wm.update_view = None;
+/// 全部 UI 文案在 render 中经 t() 现算，notify 即全量重渲染；唯一烘焙
+/// 文案（搜索框占位符）由 MainWindow 在 render 中检测语言变化自行更新。
+/// 主窗口经 view 实体通知（同窗口 handle.update 在点击 dispatch 中会被
+/// gpui 以重入为由拒绝）；关于/更新窗口是异窗句柄，可直接通知。
+pub fn refresh_language(cx: &mut App) {
+    let (main_view, others) = {
+        let wm = cx.global::<WindowManager>();
+        (
+            wm.main_view.clone(),
+            [wm.about, wm.update]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+        )
+    };
+    if let Some(view) = main_view {
+        view.update(cx, |_, cx| cx.notify());
     }
-    for handle in to_close {
-        // remove_window 直接关窗（不走 on_window_should_close 的托盘拦截）
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    for handle in others {
+        let _ = handle.update(cx, |_, _, cx| cx.notify());
     }
-    create_main_window(cx, true);
 }
 
 /// 在主窗口右侧内容区打开（切换到）指定工具；主窗口不可见时先显示。

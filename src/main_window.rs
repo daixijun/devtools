@@ -11,7 +11,7 @@
 
 use crate::{components::ui, tool_window::ToolWindow, windows};
 use devtools::config::ThemeMode;
-use devtools::i18n::t;
+use devtools::i18n::{self, t, Language};
 use devtools::registry::{self, ToolDefinition};
 use gpui::{
     div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
@@ -43,6 +43,9 @@ pub struct MainWindow {
     pending_tool: Option<&'static ToolDefinition>,
     /// 右侧内容区（选中工具后创建）
     content: Option<Entity<ToolWindow>>,
+    /// 上次渲染语言：语言切换是原地刷新（窗口不销毁），render 时检测
+    /// 变化以更新烘焙进 InputState 的搜索框占位符（唯一非 render 现算文案）
+    rendered_lang: Language,
 }
 
 impl MainWindow {
@@ -89,6 +92,7 @@ impl MainWindow {
             selected_tool: None,
             pending_tool: None,
             content: None,
+            rendered_lang: i18n::current_language(),
         }
     }
 
@@ -537,6 +541,16 @@ impl Focusable for MainWindow {
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+
+        // 语言原地刷新：占位符是唯一烘焙进 InputState 的文案，检测到语言
+        // 变化时在此更新（render 上下文持有 window，set_placeholder 合法）
+        let lang = i18n::current_language();
+        if self.rendered_lang != lang {
+            self.rendered_lang = lang;
+            self.input.update(cx, |state, cx| {
+                state.set_placeholder(t("搜索工具…"), window, cx);
+            });
+        }
 
         // 消费待切换工具：创建工具页视图（需要 window，放这里统一处理）
         if let Some(tool) = self.pending_tool.take() {

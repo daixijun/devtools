@@ -84,7 +84,9 @@ impl Settings {
         self.language = language;
         crate::tray::refresh(cx);
         crate::app_menu::apply_menus(cx);
-        crate::windows::reopen_all(cx);
+        // 原地刷新：不销毁重建窗口（拆窗在 CA 事务中会触发 AppKit 崩溃，
+        // 见 windows::refresh_language 注释），通知视图以新语言重渲染
+        crate::windows::refresh_language(cx);
     }
 
     // -----------------------------------------------------------------------
