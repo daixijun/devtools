@@ -29,6 +29,15 @@ pub const EN_PAGES_MISC: &[(&str, &str)] = &[
         "解码: 将 URL 编码的文本还原为原始格式",
         "Decode: restore URL-encoded text to its original form",
     ),
+    // ---- Unicode 编解码 ----
+    (
+        "编码: 将文本转义为 \\uXXXX Unicode 转义序列（如 > → \\u003E）",
+        "Encode: escape text to \\uXXXX Unicode sequences (e.g. > → \\u003E)",
+    ),
+    (
+        "解码: 将文本中的 \\uXXXX 转义序列还原为字符，非法序列原样保留",
+        "Decode: restore \\uXXXX sequences to characters; invalid sequences are kept as-is",
+    ),
     ("错误", "Error"),
     // ---- AES 加密/解密 ----
     ("请输入要加密的文本", "Enter the text to encrypt"),

@@ -7,4 +7,5 @@ pub mod format;
 pub mod password;
 pub mod subnet;
 pub mod timestamp;
+pub mod unicode;
 pub mod url;

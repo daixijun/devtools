@@ -15,6 +15,7 @@ pub fn create_tool_view(
     match tool.id {
         "base64" => base64::Base64::create_view(window, cx),
         "url" => url::Url::create_view(window, cx),
+        "unicode" => unicode::Unicode::create_view(window, cx),
         "aes" => aes::Aes::create_view(window, cx),
         "md5crypto" => md5_crypto::Md5Crypto::create_view(window, cx),
         "shacrypto" => sha_crypto::ShaCrypto::create_view(window, cx),
@@ -70,6 +71,7 @@ pub mod password_hasher;
 pub mod sha_crypto;
 pub mod subnet_calculator;
 pub mod timestamp_converter;
+pub mod unicode;
 pub mod url;
 pub mod url_decode;
 pub mod url_encode;

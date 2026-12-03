@@ -1,4 +1,4 @@
-//! EN 词条：registry 元数据（8 分类名 + 31 工具名与描述）。
+//! EN 词条：registry 元数据（8 分类名 + 32 工具名与描述）。
 //!
 //! 与 `src/registry.rs` 一一对应；`i18n/mod.rs` 的测试强制全量覆盖
 //! （新增工具漏词条会 fail test_en_registry_covers_all_tools_and_categories）。
@@ -27,6 +27,11 @@ pub const EN_REGISTRY: &[(&str, &str)] = &[
     (
         "URL 编码和解码工具，对 URL 中的特殊字符进行百分号编码转换",
         "Percent-encode or decode special characters in URLs",
+    ),
+    ("Unicode 编解码", "Unicode Escape/Unescape"),
+    (
+        "Unicode 转义编解码工具，将文本与 \\uXXXX 转义序列（如 \\u003e）互相转换",
+        "Escape text to \\uXXXX sequences (e.g. \\u003e) and back",
     ),
     ("AES 加密/解密", "AES Encrypt/Decrypt"),
     (

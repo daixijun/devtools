@@ -1,4 +1,4 @@
-//! 工具注册表（32 个工具 + 8 个分类）。
+//! 工具注册表（33 个工具 + 8 个分类）。
 //!
 //! 工具元数据的权威来源（id、中文名称/描述、keywords、分类、窗口尺寸）。
 //! 名称/描述为中文原文，展示时经 i18n::t 翻译（EN 表见 src/i18n/en_registry.rs）。
@@ -91,6 +91,19 @@ pub const TOOLS: &[ToolDefinition] = &[
             "decode",
             "percent",
             "百分号",
+        ],
+        category: "encoding",
+        window_size: WindowSize {
+            width: 900,
+            height: 700,
+        },
+    },
+    ToolDefinition {
+        id: "unicode",
+        name: "Unicode 编解码",
+        description: "Unicode 转义编解码工具，将文本与 \\uXXXX 转义序列（如 \\u003e）互相转换",
+        keywords: &[
+            "unicode", "转义", "escape", "unescape", "\\u", "编码", "解码", "字符",
         ],
         category: "encoding",
         window_size: WindowSize {
@@ -715,7 +728,7 @@ mod tests {
 
     #[test]
     fn test_registry_counts() {
-        assert_eq!(TOOLS.len(), 31);
+        assert_eq!(TOOLS.len(), 32);
         assert_eq!(CATEGORIES.len(), 8);
         let per_category: Vec<(usize, &str)> = CATEGORIES
             .iter()
@@ -724,7 +737,7 @@ mod tests {
         assert_eq!(
             per_category,
             vec![
-                (9, "encoding"),
+                (10, "encoding"),
                 (6, "certificate"),
                 (4, "network"),
                 (5, "dataformat"),
@@ -738,8 +751,8 @@ mod tests {
 
     #[test]
     fn test_search() {
-        assert_eq!(search_tools("").len(), 31);
-        assert_eq!(search_tools("   ").len(), 31);
+        assert_eq!(search_tools("").len(), 32);
+        assert_eq!(search_tools("   ").len(), 32);
         assert!(search_tools("json").iter().any(|t| t.id == "jsonformatter"));
         assert!(search_tools("JWT").iter().any(|t| t.id == "jwt"));
         assert!(search_tools("子网")
