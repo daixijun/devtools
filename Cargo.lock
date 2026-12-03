@@ -1554,7 +1554,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
- "toml 0.8.23",
+ "toml 1.2.2+spec-1.1.0",
  "tray-icon",
  "webpki-roots",
  "windows-sys 0.60.2",

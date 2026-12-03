@@ -73,7 +73,7 @@ ctr = "0.10"
 cfb-mode = "0.9"
 bcrypt = "0.19"
 serde_yaml = "0.9"
-toml = "0.8"
+toml = "1.2"
 sqlparser = "0.58"
 
 # 系统集成；rfd = 文件对话框（批次 II/III 工具使用）
