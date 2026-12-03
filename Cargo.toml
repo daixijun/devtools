@@ -109,7 +109,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # 菜单用 tray_icon::menu（tray-icon 对 muda 的 re-export），勿直接声明 muda，
 # 否则 cargo 报 unused dependency
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-tray-icon = "0.26"
+tray-icon = "0.28"
 
 # macOS：Metal 渲染后端（font-kit 字体栅格化）+ libheif 解码（HEIF 属 Apple
 # 生态格式；其他平台无此能力，输入 HEIF 报不支持）
