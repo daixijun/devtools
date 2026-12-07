@@ -1,5 +1,8 @@
 use crate::i18n::{t, tf};
 use crate::tools::cert_chain_utils::{determine_chain_level, is_self_signed, issuer_in_chain};
+use crate::tools::ssl_hosts::probe_hosts_binding;
+pub use crate::tools::ssl_hosts::{ConnectedVia, HostsBindingInfo};
+use crate::tools::ssl_service_cves::service_cve_findings_online;
 use chrono_tz::Asia::Shanghai;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
@@ -126,6 +129,8 @@ pub struct SslInfo {
     pub ocsp_stapling: Option<bool>,
     /// 安全策略检查清单（逐项 通过/未通过/未能判定/不适用）
     pub security_checks: Option<Vec<SecurityCheck>>,
+    /// 本机 hosts 绑定与解析观测（成功检测时恒为 Some）
+    pub hosts_binding: Option<HostsBindingInfo>,
 }
 
 /// HSTS（Strict-Transport-Security）响应头解析结果
@@ -216,6 +221,50 @@ pub enum RenegotiationStatus {
     Unknown,
 }
 
+/// 检测目标：域名 + 可选直连 IP（curl --resolve 语义）。
+/// SNI / ClientHello / 证书校验 / URL 主机名始终用域名；`ip` 只改变 TCP 连接目标
+#[derive(Debug, Clone)]
+struct ScanTarget {
+    /// 已规范化的检测域名
+    domain: String,
+    /// 指定直连 IP；None = 交由系统解析（hosts 绑定经由这条路径生效）
+    ip: Option<IpAddr>,
+}
+
+impl ScanTarget {
+    /// 仅域名、系统解析
+    fn new(domain: &str) -> Self {
+        Self {
+            domain: domain.to_string(),
+            ip: None,
+        }
+    }
+}
+
+/// 所有 TCP 连接目标的唯一入口：指定 IP 时直连 SocketAddr（IPv6 安全，不做
+/// 字符串拼接），否则「域名:端口」交由系统解析（hosts 绑定经这条路径生效）
+async fn tcp_connect(target: &ScanTarget, port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    match target.ip {
+        Some(ip) => tokio::net::TcpStream::connect(SocketAddr::new(ip, port)).await,
+        None => tokio::net::TcpStream::connect(format!("{}:{}", target.domain, port)).await,
+    }
+}
+
+/// HTTP 探测用 reqwest 构建器（三处探测共用）。指定 IP 时把域名解析固定到该 IP
+/// （URL 主机名/SNI/证书校验不变），并关闭代理：代理会自行解析目标域名，
+/// 指定 IP 的语义被架空，响应头证据会与 TLS 证据来自不同服务器
+fn probe_client_builder(target: &ScanTarget) -> reqwest::ClientBuilder {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .danger_accept_invalid_certs(true);
+    if let Some(ip) = target.ip {
+        builder = builder
+            .resolve(&target.domain, SocketAddr::new(ip, 0))
+            .no_proxy();
+    }
+    builder
+}
+
 fn resolve_domain_ip(domain: &str) -> Result<IpAddr, String> {
     match dns_lookup::lookup_host(domain) {
         Ok(ips) => {
@@ -230,6 +279,8 @@ fn resolve_domain_ip(domain: &str) -> Result<IpAddr, String> {
     }
 }
 
+/// 平明文 HTTP 头采集服务器标识（仅 IP 字面量目标可达；域名目标在 SocketAddr
+/// 解析处即返回 None，指定 IP 检测时服务器标识由 fetch_https_headers 提供）
 fn get_server_info(domain: &str, port: u16) -> Option<String> {
     let addr = match format!("{}:{}", domain, port).parse::<SocketAddr>() {
         Ok(addr) => addr,
@@ -304,14 +355,10 @@ struct HttpsHeaders {
     hsts: Option<HstsInfo>,
 }
 
-async fn fetch_https_headers(domain: &str) -> Option<HttpsHeaders> {
+async fn fetch_https_headers(target: &ScanTarget) -> Option<HttpsHeaders> {
     // Make an HTTPS request to get server headers
-    let url = format!("https://{}/", domain);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .danger_accept_invalid_certs(true) // We're just checking headers
-        .build()
-        .ok()?;
+    let url = format!("https://{}/", target.domain);
+    let client = probe_client_builder(target).build().ok()?;
     let response = client.head(&url).send().await.ok()?;
     let header_str = |name: &str| -> Option<&str> { response.headers().get(name)?.to_str().ok() };
 
@@ -504,11 +551,11 @@ struct HttpFeatures {
 }
 
 /// ALPN / SPDY / HTTP3 探测相互独立，并发执行
-async fn probe_http_features(domain: &str, port: u16) -> HttpFeatures {
+async fn probe_http_features(target: &ScanTarget, port: u16) -> HttpFeatures {
     let (alpn, spdy, http3) = tokio::join!(
-        check_alpn_support(domain, port),
-        check_spdy_support(domain, port),
-        check_http3_support(domain, port),
+        check_alpn_support(target, port),
+        check_spdy_support(target, port),
+        check_http3_support(target, port),
     );
     let alpn_protocols = alpn.ok();
     // HTTP/2 以 ALPN 是否协商出 h2 为准（浏览器同样只经 ALPN 协商 HTTP/2），
@@ -526,11 +573,11 @@ async fn probe_http_features(domain: &str, port: u16) -> HttpFeatures {
 
 /// 各协议版本是否受支持（保持 PROBED_VERSIONS 顺序）。各版本并发探测——
 /// 服务器对 SSL 2.0 / TLS 1.3 探测不应答时要吃满超时，串行会把耗时逐项叠加
-async fn probe_protocol_versions(domain: &str, port: u16) -> Vec<(&'static str, bool)> {
+async fn probe_protocol_versions(target: &ScanTarget, port: u16) -> Vec<(&'static str, bool)> {
     futures::future::join_all(PROBED_VERSIONS.iter().map(|version| async move {
         (
             *version,
-            check_tls_version_support(domain, port, version).await,
+            check_tls_version_support(target, port, version).await,
         )
     }))
     .await
@@ -589,21 +636,21 @@ fn assemble_protocol_support(
     scan
 }
 
-async fn check_tls_version_support(domain: &str, port: u16, version: &str) -> bool {
+async fn check_tls_version_support(target: &ScanTarget, port: u16, version: &str) -> bool {
     match version {
         // SSL 2.0 使用 V2 格式握手探测
-        "SSL 2.0" => probe_ssl_v2(domain, port).await,
+        "SSL 2.0" => probe_ssl_v2(target, port).await,
         // TLS 1.3：rustls 实现了全部三个标准 TLS 1.3 套件，真实握手即可判定
-        "TLS 1.3" => tls_handshake_succeeds(domain, port, &[&rustls::version::TLS13], None).await,
+        "TLS 1.3" => tls_handshake_succeeds(target, port, &[&rustls::version::TLS13], None).await,
         // TLS 1.2：rustls 连不上不代表服务器不支持——只提供 rustls 没有的套件
         // （RC4/3DES/DHE/NULL 等）的服务器同样会说 TLS 1.2，用原始 ClientHello 兜底
         "TLS 1.2" => {
-            tls_handshake_succeeds(domain, port, &[&rustls::version::TLS12], None).await
-                || raw_version_supported(domain, port, PROBE_TLS12).await
+            tls_handshake_succeeds(target, port, &[&rustls::version::TLS12], None).await
+                || raw_version_supported(target, port, PROBE_TLS12).await
         }
         // SSL 3.0 / TLS 1.0 / TLS 1.1 rustls 不支持，用原始 ClientHello 探测
         _ => match probe_version_by_name(version) {
-            Some(probe) => raw_version_supported(domain, port, probe).await,
+            Some(probe) => raw_version_supported(target, port, probe).await,
             None => false,
         },
     }
@@ -611,7 +658,7 @@ async fn check_tls_version_support(domain: &str, port: u16, version: &str) -> bo
 
 /// 原始 ClientHello 版本探测：服务器以精确版本回应 ServerHello 即视为支持。
 /// 服务器回应其他版本属协议违规，不能视为支持
-async fn raw_version_supported(domain: &str, port: u16, probe: ProbeVersion) -> bool {
+async fn raw_version_supported(target: &ScanTarget, port: u16, probe: ProbeVersion) -> bool {
     let opts = ClientHelloOptions {
         probe,
         cipher_codes: candidate_codes(probe.name),
@@ -619,8 +666,8 @@ async fn raw_version_supported(domain: &str, port: u16, probe: ProbeVersion) -> 
         include_sig_algs: probe == PROBE_TLS12,
         ..Default::default()
     };
-    let hello = build_client_hello(domain, &opts);
-    probe_tls_handshake(domain, port, &hello)
+    let hello = build_client_hello(&target.domain, &opts);
+    probe_tls_handshake(target, port, &hello)
         .await
         .and_then(|record| parse_server_hello(&record))
         .is_some_and(|info| info.legacy_version == Some((probe.major, probe.minor)))
@@ -630,14 +677,14 @@ async fn raw_version_supported(domain: &str, port: u16, probe: ProbeVersion) -> 
 /// 协议/套件支持与证书有效性无关（诊断场景正是证书有问题的服务器），
 /// 使用放行型验证器，验证失败不影响探测结果
 async fn tls_handshake_once(
-    domain: &str,
+    target: &ScanTarget,
     port: u16,
     versions: &[&'static rustls::SupportedProtocolVersion],
     only_suite: Option<rustls::SupportedCipherSuite>,
 ) -> ProbeOutcome<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let server_name = match ServerName::try_from(domain.to_string()) {
+    let server_name = match ServerName::try_from(target.domain.to_string()) {
         Ok(name) => name,
         Err(_) => return ProbeOutcome::Rejected,
     };
@@ -645,11 +692,7 @@ async fn tls_handshake_once(
     let (config, _) = diagnostics_client_config_with(versions, only_suite);
     let connector = TlsConnector::from(Arc::new(config));
 
-    let stream = match tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::TcpStream::connect(format!("{}:{}", domain, port)),
-    )
-    .await
+    let stream = match tokio::time::timeout(Duration::from_secs(5), tcp_connect(target, port)).await
     {
         Ok(Ok(stream)) => stream,
         _ => return ProbeOutcome::Unreachable,
@@ -684,13 +727,13 @@ async fn tls_handshake_once(
 /// 用 rustls 以指定的协议版本（可选：再限定单个套件）完成真实握手是否成功。
 /// 连不上与静默超时都会重试；服务器明确拒绝（或重试耗尽）时返回 false
 async fn tls_handshake_succeeds(
-    domain: &str,
+    target: &ScanTarget,
     port: u16,
     versions: &[&'static rustls::SupportedProtocolVersion],
     only_suite: Option<rustls::SupportedCipherSuite>,
 ) -> bool {
     probe_until_concluded(
-        |_| tls_handshake_once(domain, port, versions, only_suite),
+        |_| tls_handshake_once(target, port, versions, only_suite),
         PROBE_RETRY_DELAY,
     )
     .await
@@ -716,11 +759,11 @@ fn tls13_candidate_suites() -> Vec<(u16, &'static str, rustls::SupportedCipherSu
 /// 逐个 TLS 1.3 套件用 rustls 完成受限的真实握手。rustls 自带 x25519 与 P-256 两份
 /// key share 并能响应 HelloRetryRequest——手工拼 TLS 1.3 ClientHello 只能携带 x25519
 /// 占位公钥，服务器偏好其他曲线时拿不到结论
-async fn probe_tls13_suites(domain: &str, port: u16) -> Vec<CipherSuite> {
+async fn probe_tls13_suites(target: &ScanTarget, port: u16) -> Vec<CipherSuite> {
     let mut accepted = Vec::new();
     for (code, name, suite) in tls13_candidate_suites() {
         let _ = code;
-        if tls_handshake_succeeds(domain, port, &[&rustls::version::TLS13], Some(suite)).await {
+        if tls_handshake_succeeds(target, port, &[&rustls::version::TLS13], Some(suite)).await {
             accepted.push(CipherSuite {
                 name: name.to_string(),
                 versions: vec!["TLS 1.3".to_string()],
@@ -1185,13 +1228,12 @@ where
 }
 
 /// 发送原始 ClientHello 并读取服务器返回的第一个记录（单次尝试）
-async fn probe_tls_handshake_once(domain: &str, port: u16, hello: &[u8]) -> ProbeOutcome<Vec<u8>> {
-    let stream = match tokio::time::timeout(
-        PROBE_IO_TIMEOUT,
-        tokio::net::TcpStream::connect(format!("{}:{}", domain, port)),
-    )
-    .await
-    {
+async fn probe_tls_handshake_once(
+    target: &ScanTarget,
+    port: u16,
+    hello: &[u8],
+) -> ProbeOutcome<Vec<u8>> {
+    let stream = match tokio::time::timeout(PROBE_IO_TIMEOUT, tcp_connect(target, port)).await {
         Ok(Ok(stream)) => stream,
         _ => return ProbeOutcome::Unreachable,
     };
@@ -1235,23 +1277,20 @@ async fn probe_tls_handshake_once(domain: &str, port: u16, hello: &[u8]) -> Prob
 
 /// 发送原始 ClientHello 并读取服务器返回的第一个记录。
 /// 连不上与静默超时都会重试；服务器明确拒绝（或重试耗尽）时返回 None
-async fn probe_tls_handshake(domain: &str, port: u16, hello: &[u8]) -> Option<Vec<u8>> {
+async fn probe_tls_handshake(target: &ScanTarget, port: u16, hello: &[u8]) -> Option<Vec<u8>> {
     probe_until_concluded(
-        |_| probe_tls_handshake_once(domain, port, hello),
+        |_| probe_tls_handshake_once(target, port, hello),
         PROBE_RETRY_DELAY,
     )
     .await
 }
 
-/// 建立探测用 TCP 连接（3 秒超时）
-async fn connect_probe(domain: &str, port: u16) -> Option<tokio::net::TcpStream> {
-    tokio::time::timeout(
-        PROBE_IO_TIMEOUT,
-        tokio::net::TcpStream::connect(format!("{}:{}", domain, port)),
-    )
-    .await
-    .ok()?
-    .ok()
+/// 建立探测用 TCP 连接（5 秒超时）
+async fn connect_probe(target: &ScanTarget, port: u16) -> Option<tokio::net::TcpStream> {
+    tokio::time::timeout(PROBE_IO_TIMEOUT, tcp_connect(target, port))
+        .await
+        .ok()?
+        .ok()
 }
 
 /// ClientHello 之后、ServerHelloDone 之前的握手观测
@@ -1449,7 +1488,7 @@ where
 /// 取第一个结论性结果。仅支持 TLS 1.3 的服务器不适用（TLS 1.3 无心跳机制）。
 /// 「未能完成」（握手被网络问题打断）会重试，不因丢包放弃判定
 async fn probe_heartbleed(
-    domain: &str,
+    target: &ScanTarget,
     port: u16,
     supported_versions: &[String],
 ) -> HeartbleedStatus {
@@ -1463,12 +1502,13 @@ async fn probe_heartbleed(
         };
         let probed = probe_until_concluded(
             |_| async {
-                match connect_probe(domain, port).await {
-                    Some(mut stream) => match heartbleed_exchange(domain, probe, &mut stream).await
-                    {
-                        HeartbleedStatus::Unknown => ProbeOutcome::Silent,
-                        concluded => ProbeOutcome::Completed(concluded),
-                    },
+                match connect_probe(target, port).await {
+                    Some(mut stream) => {
+                        match heartbleed_exchange(&target.domain, probe, &mut stream).await {
+                            HeartbleedStatus::Unknown => ProbeOutcome::Silent,
+                            concluded => ProbeOutcome::Completed(concluded),
+                        }
+                    }
                     None => ProbeOutcome::Unreachable,
                 }
             },
@@ -1579,7 +1619,7 @@ where
 /// DH 参数探测：返回各目标中观测到的最小 DH 素数位长。
 /// 服务器未启用 DHE 时返回 None；连接失败或握手未读完会重试
 async fn probe_dh_params(
-    domain: &str,
+    target: &ScanTarget,
     port: u16,
     per_version: &[(String, Vec<CipherSuite>)],
 ) -> Option<DhParams> {
@@ -1587,10 +1627,10 @@ async fn probe_dh_params(
     for (probe, code) in dh_probe_targets(per_version) {
         let observed = probe_until_concluded(
             |_| async {
-                let Some(mut stream) = connect_probe(domain, port).await else {
+                let Some(mut stream) = connect_probe(target, port).await else {
                     return ProbeOutcome::Unreachable;
                 };
-                match dh_exchange(domain, probe, code, &mut stream).await {
+                match dh_exchange(&target.domain, probe, code, &mut stream).await {
                     Some(bits) => ProbeOutcome::Completed(bits),
                     None => ProbeOutcome::Silent,
                 }
@@ -1620,7 +1660,7 @@ async fn probe_dh_params(
 /// 安全重协商探测：在服务器支持的最高 ≤TLS 1.2 版本上携带空 renegotiation_info
 /// 扩展，观察 ServerHello 是否回应。仅 TLS 1.3 的服务器不适用（无重协商机制）
 async fn probe_secure_renegotiation(
-    domain: &str,
+    target: &ScanTarget,
     port: u16,
     supported_versions: &[String],
 ) -> RenegotiationStatus {
@@ -1641,8 +1681,8 @@ async fn probe_secure_renegotiation(
         include_renegotiation_info: true,
         ..Default::default()
     };
-    let hello = build_client_hello(domain, &opts);
-    let Some(record) = probe_tls_handshake(domain, port, &hello).await else {
+    let hello = build_client_hello(&target.domain, &opts);
+    let Some(record) = probe_tls_handshake(target, port, &hello).await else {
         return RenegotiationStatus::Unknown;
     };
     match parse_server_hello(&record) {
@@ -1686,13 +1726,8 @@ fn ssl_v2_client_hello() -> Vec<u8> {
 }
 
 /// SSL 2.0 V2 格式握手探测（单次尝试）
-async fn probe_ssl_v2_once(domain: &str, port: u16, hello: &[u8]) -> ProbeOutcome<bool> {
-    let stream = match tokio::time::timeout(
-        PROBE_IO_TIMEOUT,
-        tokio::net::TcpStream::connect(format!("{}:{}", domain, port)),
-    )
-    .await
-    {
+async fn probe_ssl_v2_once(target: &ScanTarget, port: u16, hello: &[u8]) -> ProbeOutcome<bool> {
+    let stream = match tokio::time::timeout(PROBE_IO_TIMEOUT, tcp_connect(target, port)).await {
         Ok(Ok(stream)) => stream,
         _ => return ProbeOutcome::Unreachable,
     };
@@ -1729,10 +1764,10 @@ async fn probe_ssl_v2_once(domain: &str, port: u16, hello: &[u8]) -> ProbeOutcom
 }
 
 /// SSL 2.0 是否受支持。连不上与静默超时都会重试；明确拒绝（或重试耗尽）时为 false
-async fn probe_ssl_v2(domain: &str, port: u16) -> bool {
+async fn probe_ssl_v2(target: &ScanTarget, port: u16) -> bool {
     let hello = ssl_v2_client_hello();
     probe_until_concluded(
-        |_| probe_ssl_v2_once(domain, port, &hello),
+        |_| probe_ssl_v2_once(target, port, &hello),
         PROBE_RETRY_DELAY,
     )
     .await
@@ -1742,7 +1777,7 @@ async fn probe_ssl_v2(domain: &str, port: u16) -> bool {
 /// 枚举服务器在指定协议版本下真实接受的加密套件。
 /// 返回 (套件列表, 服务器是否选择了 zlib 压缩)。`limiter` 为整个检测共享的并发限额
 async fn probe_cipher_suites_for_version(
-    domain: &str,
+    target: &ScanTarget,
     port: u16,
     version: &str,
     limiter: Arc<tokio::sync::Semaphore>,
@@ -1750,7 +1785,7 @@ async fn probe_cipher_suites_for_version(
     // TLS 1.3 用 rustls 逐套件做真实握手（见 probe_tls13_suites）
     let probe = match probe_version_by_name(version) {
         Some(p) => p,
-        None => return (probe_tls13_suites(domain, port).await, false),
+        None => return (probe_tls13_suites(target, port).await, false),
     };
 
     let jobs: Vec<(u16, &str)> = CANDIDATE_SUITES
@@ -1762,11 +1797,10 @@ async fn probe_cipher_suites_for_version(
     // 并发探测（受全局并发限额约束，单次连接 3s 超时）
     let semaphore = limiter;
     let mut set = tokio::task::JoinSet::new();
-    let domain_owned = domain.to_string();
 
     for (code, name) in jobs {
         let semaphore = semaphore.clone();
-        let domain = domain_owned.clone();
+        let target = target.clone();
         let version_owned = version.to_string();
         set.spawn(async move {
             let _permit = semaphore.acquire().await;
@@ -1780,10 +1814,10 @@ async fn probe_cipher_suites_for_version(
                 include_sig_algs: probe == PROBE_TLS12,
                 ..Default::default()
             };
-            let hello = build_client_hello(&domain, &opts);
+            let hello = build_client_hello(&target.domain, &opts);
             let mut accepted = false;
             let mut zlib = false;
-            if let Some(record) = probe_tls_handshake(&domain, port, &hello).await {
+            if let Some(record) = probe_tls_handshake(&target, port, &hello).await {
                 if let Some(info) = parse_server_hello(&record) {
                     // 必须精确匹配响应版本：服务器响应其他版本不能视为支持
                     if info.legacy_version == Some((probe.major, probe.minor)) {
@@ -1865,16 +1899,12 @@ fn aggregate_cipher_suites(
     merged
 }
 
-async fn check_spdy_support(domain: &str, port: u16) -> Result<bool, String> {
+async fn check_spdy_support(target: &ScanTarget, port: u16) -> Result<bool, String> {
     // SPDY is deprecated and rarely used, but we can check for it
     // Most modern servers have disabled SPDY in favor of HTTP/2
-    let url = format!("https://{}:{}", domain, port);
+    let url = format!("https://{}:{}", target.domain, port);
 
-    match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .danger_accept_invalid_certs(true)
-        .build()
-    {
+    match probe_client_builder(target).build() {
         Ok(client) => {
             match client.head(&url).send().await {
                 Ok(response) => {
@@ -1899,19 +1929,15 @@ async fn check_spdy_support(domain: &str, port: u16) -> Result<bool, String> {
     }
 }
 
-async fn check_http3_support(domain: &str, _port: u16) -> Result<bool, String> {
+async fn check_http3_support(target: &ScanTarget, _port: u16) -> Result<bool, String> {
     // HTTP/3 检测通过多种方法:
     // 1. 检查 Alt-Svc 头部是否支持 h3
     // 2. 尝试 UDP QUIC 连接
     // 3. 检查 DNS HTTPS 记录
 
     // Method 1: Check Alt-Svc header for HTTP/3 (h3) support
-    let url = format!("https://{}/", domain);
-    match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .danger_accept_invalid_certs(true) // We're checking protocol support
-        .build()
-    {
+    let url = format!("https://{}/", target.domain);
+    match probe_client_builder(target).build() {
         Ok(client) => {
             match client.head(&url).send().await {
                 Ok(response) => {
@@ -1946,11 +1972,11 @@ async fn check_http3_support(domain: &str, _port: u16) -> Result<bool, String> {
     }
 }
 
-async fn check_alpn_support(domain: &str, port: u16) -> Result<Vec<String>, String> {
+async fn check_alpn_support(target: &ScanTarget, port: u16) -> Result<Vec<String>, String> {
     // Initialize crypto provider
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let server_name = match ServerName::try_from(domain.to_string()) {
+    let server_name = match ServerName::try_from(target.domain.to_string()) {
         Ok(name) => name,
         Err(_) => return Ok(vec![]),
     };
@@ -1962,16 +1988,12 @@ async fn check_alpn_support(domain: &str, port: u16) -> Result<Vec<String>, Stri
 
     let connector = TlsConnector::from(Arc::new(config));
 
-    let stream = match tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(format!("{}:{}", domain, port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(_)) => return Ok(vec![]),
-        Err(_) => return Ok(vec![]), // 超时
-    };
+    let stream =
+        match tokio::time::timeout(Duration::from_secs(10), tcp_connect(target, port)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(_)) => return Ok(vec![]),
+            Err(_) => return Ok(vec![]), // 超时
+        };
 
     let tls_stream = match tokio::time::timeout(
         Duration::from_secs(10),
@@ -2270,11 +2292,11 @@ struct TlsSession {
     ocsp_stapled: Option<bool>,
 }
 
-async fn check_tls_connection(domain: &str, port: u16) -> Result<TlsSession, String> {
+async fn check_tls_connection(target: &ScanTarget, port: u16) -> Result<TlsSession, String> {
     // Initialize crypto provider
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let server_name = match ServerName::try_from(domain.to_string()) {
+    let server_name = match ServerName::try_from(target.domain.to_string()) {
         Ok(name) => name,
         Err(_) => return Err(t("无效的域名").to_string()),
     };
@@ -2285,16 +2307,12 @@ async fn check_tls_connection(domain: &str, port: u16) -> Result<TlsSession, Str
 
     // TCP 连接与 TLS 握手都包超时：目标不可达时内核连接超时可达 75s+，
     // 对端接受连接后不应答 ClientHello 时握手会永久挂起
-    let stream = match tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(format!("{}:{}", domain, port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return Err(tf("TCP 连接失败: {}", &[&e.to_string()])),
-        Err(_) => return Err(t("TCP 连接超时（10 秒）").to_string()),
-    };
+    let stream =
+        match tokio::time::timeout(Duration::from_secs(10), tcp_connect(target, port)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => return Err(tf("TCP 连接失败: {}", &[&e.to_string()])),
+            Err(_) => return Err(t("TCP 连接超时（10 秒）").to_string()),
+        };
 
     let tls_stream = match tokio::time::timeout(
         Duration::from_secs(10),
@@ -2459,16 +2477,19 @@ fn session_from_raw_chain(
 /// （RC4/3DES/DHE/NULL-only、仅旧协议）——这类弱配置正是要诊断的对象，
 /// 没有回退就只会得到一句「TLS 连接失败」。按 TLS 1.2 → 1.1 → 1.0 → SSL 3.0
 /// 依次用原始握手取证书链，后续的协议/套件/漏洞探测本就不依赖 rustls
-async fn raw_tls_session(domain: &str, port: u16) -> Option<TlsSession> {
+async fn raw_tls_session(target: &ScanTarget, port: u16) -> Option<TlsSession> {
     for probe in [PROBE_TLS12, PROBE_TLS11, PROBE_TLS10, PROBE_SSL30] {
-        let Some(mut stream) = connect_probe(domain, port).await else {
+        let Some(mut stream) = connect_probe(target, port).await else {
             continue;
         };
-        let Some((chain, cipher_code)) = raw_certificate_exchange(domain, probe, &mut stream).await
+        let Some((chain, cipher_code)) =
+            raw_certificate_exchange(&target.domain, probe, &mut stream).await
         else {
             continue;
         };
-        if let Some(session) = session_from_raw_chain(domain, &chain, cipher_code, probe.name) {
+        if let Some(session) =
+            session_from_raw_chain(&target.domain, &chain, cipher_code, probe.name)
+        {
             return Some(session);
         }
     }
@@ -2971,8 +2992,9 @@ fn finding(
 
 /// 证据驱动的安全发现：每条发现都对应一项实际观测到的证据——握手回应、
 /// ServerKeyExchange 内容、证书字段或 HTTP 响应头。无法远程可靠判定的漏洞
-/// （依赖服务器软件版本的 CCS 注入、各类 Padding Oracle 等）不在此列出，
-/// UI 会说明这一限制。
+/// （依赖协议实现的各类 Padding Oracle 等）不在此列出，UI 会说明这一限制。
+/// 基于服务器头披露版本的 Web 服务 CVE 匹配由 ssl_service_cves 单独产出，
+/// 属「潜在风险」类（grade_cap 留空），与本函数的握手确认类发现合并展示。
 fn detect_cve_vulnerabilities(
     cert: &SslCertificate,
     evidence: &ScanEvidence,
@@ -4394,23 +4416,33 @@ pub fn is_valid_domain(domain: &str) -> bool {
     true
 }
 
-pub async fn check_ssl_info(domain: String) -> Result<SslInfo, String> {
+pub async fn check_ssl_info(domain: String, target_ip: Option<IpAddr>) -> Result<SslInfo, String> {
     let domain = normalize_domain_input(&domain);
 
     if domain.is_empty() {
         return Err(t("域名不能为空").to_string());
     }
 
-    // Resolve IP address
-    let server_ip = resolve_domain_ip(&domain).ok().map(|ip| ip.to_string());
+    // 检测目标：指定 IP 仅改变连接目标，SNI / 证书校验仍按域名
+    let target = ScanTarget {
+        ip: target_ip,
+        ..ScanTarget::new(&domain)
+    };
 
-    // 阶段 1（并发）：主 TLS 连接、服务器头与 HSTS、ALPN/SPDY/HTTP3、各协议版本支持。
-    // 相互独立，串行执行时高延迟链路会把总耗时放大数倍
-    let (main_session, headers, features, version_support) = tokio::join!(
-        check_tls_connection(&domain, 443),
-        fetch_https_headers(&domain),
-        probe_http_features(&domain, 443),
-        probe_protocol_versions(&domain, 443),
+    // Resolve IP address（指定 IP 直接采用；否则系统解析首个 IP）
+    let server_ip = match target_ip {
+        Some(ip) => Some(ip.to_string()),
+        None => resolve_domain_ip(&domain).ok().map(|ip| ip.to_string()),
+    };
+
+    // 阶段 1（并发）：主 TLS 连接、服务器头与 HSTS、ALPN/SPDY/HTTP3、各协议版本支持、
+    // hosts 绑定观测。相互独立，串行执行时高延迟链路会把总耗时放大数倍
+    let (main_session, headers, features, version_support, hosts_binding) = tokio::join!(
+        check_tls_connection(&target, 443),
+        fetch_https_headers(&target),
+        probe_http_features(&target, 443),
+        probe_protocol_versions(&target, 443),
+        probe_hosts_binding(&domain, target_ip),
     );
     let server_info = headers
         .as_ref()
@@ -4424,11 +4456,11 @@ pub async fn check_ssl_info(domain: String) -> Result<SslInfo, String> {
         Ok(session) => session,
         Err(rustls_err) => {
             // 两条路都失败时整体再试一轮：丢包等瞬时故障不应直接变成「检测失败」
-            let session = match raw_tls_session(&domain, 443).await {
+            let session = match raw_tls_session(&target, 443).await {
                 Some(session) => Some(session),
-                None => match check_tls_connection(&domain, 443).await {
+                None => match check_tls_connection(&target, 443).await {
                     Ok(session) => Some(session),
-                    Err(_) => raw_tls_session(&domain, 443).await,
+                    Err(_) => raw_tls_session(&target, 443).await,
                 },
             };
             session.ok_or(rustls_err)?
@@ -4448,12 +4480,15 @@ pub async fn check_ssl_info(domain: String) -> Result<SslInfo, String> {
     let limiter = Arc::new(tokio::sync::Semaphore::new(SCAN_MAX_CONCURRENCY));
     let enumerations =
         futures::future::join_all(supported_versions.iter().map(|version| {
-            probe_cipher_suites_for_version(&domain, 443, version, limiter.clone())
+            probe_cipher_suites_for_version(&target, 443, version, limiter.clone())
         }));
-    let (enumerations, heartbleed, renegotiation) = tokio::join!(
+    // 同阶段并发在线查询 NVD（Web 服务披露版本的 CVE 匹配）；网络异常时其
+    // 内部回退内置快照，不影响检测结果与耗时（阶段 2 本就长于 NVD 查询）
+    let (enumerations, heartbleed, renegotiation, service_findings) = tokio::join!(
         enumerations,
-        probe_heartbleed(&domain, 443, &supported_versions),
-        probe_secure_renegotiation(&domain, 443, &supported_versions),
+        probe_heartbleed(&target, 443, &supported_versions),
+        probe_secure_renegotiation(&target, 443, &supported_versions),
+        service_cve_findings_online(server_info.as_deref()),
     );
     let scan = assemble_protocol_support(&version_support, enumerations, &features);
     let ProtocolScan {
@@ -4469,7 +4504,7 @@ pub async fn check_ssl_info(domain: String) -> Result<SslInfo, String> {
     );
 
     // 阶段 3：依赖枚举结果的探测——按服务器确实接受的 DHE 套件读 DH 参数强度
-    let dh = probe_dh_params(&domain, 443, &per_version).await;
+    let dh = probe_dh_params(&target, 443, &per_version).await;
     let server_cipher_order = check_server_cipher_order(&domain, 443).await.ok().flatten();
 
     let evidence = ScanEvidence {
@@ -4489,7 +4524,12 @@ pub async fn check_ssl_info(domain: String) -> Result<SslInfo, String> {
         .filter(|node| node.chain_level > 0)
         .map(|node| node.certificate.clone())
         .collect();
-    let findings = detect_findings(&cert, &ca_certs, &session.issues, &evidence);
+    let mut findings = detect_findings(&cert, &ca_certs, &session.issues, &evidence);
+    // Web 服务披露版本的 CVE 匹配（Server / X-Powered-By 头，NVD 在线数据，
+    // 失败时回退快照）：基于版本区间的「潜在风险」——发行版可能已回移植修复，
+    // grade_cap 留空不参与评分封顶，但进发现列表、计数与修复建议
+    findings.extend(service_findings);
+    findings.sort_by_key(|f| severity_rank(&f.severity));
 
     // 统一评分：四类加权分 + 等级封顶，Overview 与 Security 页共用
     let assessment = assess_security(&cert, &evidence, &findings);
@@ -4543,6 +4583,7 @@ pub async fn check_ssl_info(domain: String) -> Result<SslInfo, String> {
         hsts: evidence.hsts.clone(),
         ocsp_stapling: session.ocsp_stapled,
         security_checks: Some(build_security_checks(&evidence)),
+        hosts_binding: Some(hosts_binding),
     })
 }
 
@@ -5641,19 +5682,52 @@ mod tests {
 
         // 正常回应 → Completed，且只需一次连接
         let (port, connections) = fake_server(hello_record.clone(), false).await;
-        let outcome = probe_tls_handshake_once("127.0.0.1", port, &hello).await;
+        let outcome = probe_tls_handshake_once(&ScanTarget::new("127.0.0.1"), port, &hello).await;
         assert!(matches!(outcome, ProbeOutcome::Completed(_)));
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // alert → 明确拒绝：不重试，只有一次连接
         let (port, connections) = fake_server(record(REC_ALERT, &[0x02, 0x28]), false).await;
-        assert_eq!(probe_tls_handshake("127.0.0.1", port, &hello).await, None);
+        assert_eq!(
+            probe_tls_handshake(&ScanTarget::new("127.0.0.1"), port, &hello).await,
+            None
+        );
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // 未发一字节就关闭连接 → 明确拒绝：同样不重试
         let (port, connections) = fake_server(Vec::new(), true).await;
-        assert_eq!(probe_tls_handshake("127.0.0.1", port, &hello).await, None);
+        assert_eq!(
+            probe_tls_handshake(&ScanTarget::new("127.0.0.1"), port, &hello).await,
+            None
+        );
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_override_ip_bypasses_dns() {
+        // 域名故意选保留 TLD（.invalid 保证无法解析）：能拿到应答只能说明
+        // 连接走了指定 IP——证明覆盖在连接层替换了系统解析（curl --resolve 语义）
+        let hello_record = record(
+            REC_HANDSHAKE,
+            &handshake_message(HS_SERVER_HELLO, &server_hello_body([3, 3], 0xC02F)),
+        );
+        let opts = ClientHelloOptions {
+            probe: PROBE_TLS12,
+            cipher_codes: vec![0xC02F],
+            ..Default::default()
+        };
+        let hello = build_client_hello("does-not-resolve.invalid", &opts);
+        let (port, _connections) = fake_server(hello_record, false).await;
+
+        let target = ScanTarget {
+            domain: "does-not-resolve.invalid".to_string(),
+            ip: Some(IpAddr::from([127, 0, 0, 1])),
+        };
+        let outcome = probe_tls_handshake_once(&target, port, &hello).await;
+        assert!(
+            matches!(outcome, ProbeOutcome::Completed(_)),
+            "指定 IP 应直连回环假服务器并完成探测"
+        );
     }
 
     // ===== Heartbleed 探测 =====
@@ -7063,7 +7137,7 @@ mod tests {
     async fn smoke_check_real_domain() {
         let target = std::env::var("SSL_CHECK_DOMAIN").unwrap_or_else(|_| "github.com".to_string());
         let started = std::time::Instant::now();
-        let info = match check_ssl_info(target.clone()).await {
+        let info = match check_ssl_info(target.clone(), None).await {
             Ok(info) => info,
             Err(e) => {
                 eprintln!(
@@ -7082,7 +7156,9 @@ mod tests {
                 .map(|r| (&r.grade, r.score, &r.details))
         );
         eprintln!("HSTS: {:?}", info.hsts);
+        eprintln!("服务器版本: {:?}", info.server_info);
         eprintln!("OCSP 装订: {:?}", info.ocsp_stapling);
+        eprintln!("hosts 绑定: {:?}", info.hosts_binding);
         eprintln!(
             "套件数: {}",
             info.cipher_suites.as_ref().map(|s| s.len()).unwrap_or(0)
@@ -7144,6 +7220,12 @@ mod tests {
             return;
         }
         assert!(info.certificate_chain.is_some(), "应能构建证书链");
+        assert!(
+            info.hosts_binding
+                .as_ref()
+                .is_some_and(|h| h.hosts_readable),
+            "应采集到 hosts 绑定观测且 hosts 文件可读"
+        );
         let chain = info.certificate_chain.unwrap();
         assert!(chain.is_complete, "github.com 的链应可锚定到受信任根");
         assert!(chain.trust_anchor_info.is_some(), "应匹配到 webpki 信任锚");
@@ -7164,6 +7246,61 @@ mod tests {
         let checks = info.security_checks.unwrap();
         assert_eq!(check_status(&checks, "HEARTBLEED"), CHECK_PASS);
         assert_eq!(check_status(&checks, "RENEGOTIATION"), CHECK_PASS);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn smoke_check_with_ip_override_keeps_sni() {
+        // 指定 IP 检测：连接走该 IP，SNI / 证书校验仍按域名——
+        // server_ip 应为指定值，证书主题仍匹配目标域名
+        let target = std::env::var("SSL_CHECK_DOMAIN").unwrap_or_else(|_| "github.com".to_string());
+        let ip = match resolve_domain_ip(&target) {
+            Ok(ip) => ip,
+            Err(e) => {
+                eprintln!("=== {target}: 解析失败跳过: {e}");
+                return;
+            }
+        };
+        let started = std::time::Instant::now();
+        let info = match check_ssl_info(target.clone(), Some(ip)).await {
+            Ok(info) => info,
+            Err(e) => {
+                eprintln!(
+                    "=== {target} @{ip}: 检测失败: {e}（耗时 {:?}）",
+                    started.elapsed()
+                );
+                return;
+            }
+        };
+        eprintln!(
+            "=== {} @{ip}（耗时 {:?}）===",
+            info.domain,
+            started.elapsed()
+        );
+        eprintln!("hosts 绑定: {:?}", info.hosts_binding);
+
+        assert_eq!(
+            info.server_ip,
+            Some(ip.to_string()),
+            "server_ip 应为指定 IP"
+        );
+        assert_eq!(
+            info.hosts_binding.as_ref().map(|h| h.connected_via),
+            Some(ConnectedVia::Specified),
+            "连接来源应标记为指定 IP"
+        );
+        // SNI 按域名：证书必须匹配目标域名（主题或 SAN 精确/同域通配）
+        let cert = info.certificate.expect("应拿到证书");
+        let wildcard = format!("*.{target}");
+        let matches_domain = cert.subject.to_lowercase().contains(&target)
+            || cert.san_domains.unwrap_or_default().iter().any(|san| {
+                san.eq_ignore_ascii_case(&target) || san.eq_ignore_ascii_case(&wildcard)
+            });
+        assert!(
+            matches_domain,
+            "指定 IP 检测的证书应匹配域名（SNI 保持）: {}",
+            cert.subject
+        );
     }
 
     // ===== 证书链分析 =====

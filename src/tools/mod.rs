@@ -17,6 +17,8 @@ pub mod rsa_key_generator;
 pub mod sql_to_ent;
 pub mod sql_to_go;
 pub mod ssl_checker;
+pub mod ssl_hosts;
+pub mod ssl_service_cves;
 pub mod video_converter;
 pub mod whois;
 

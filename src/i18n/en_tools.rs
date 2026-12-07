@@ -491,4 +491,112 @@ pub const EN_TOOLS: &[(&str, &str)] = &[
         "检查服务器证书与私钥是否匹配、是否配置了错误的证书链；必要时重新签发并部署。",
         "Check that the server certificate and private key match and that the wrong chain is not configured; reissue and redeploy if necessary.",
     ),
+    // ---- Web 服务披露版本发现（潜在风险，见 ssl_service_cves）----
+    ("服务器头披露 {}，该版本命中 NVD 中此 CVE 的受影响区间",
+        "The server header discloses {}; the version hits this CVE's affected range in NVD"),
+    (
+        "升级至对应产品的最新稳定版本；可参考 NVD 详情中的厂商公告确认修复版本与发行版安全公告。",
+        "Upgrade to the latest stable release of the product; confirm the fixed version in the vendor advisory linked from the NVD entry and in your distro's security advisories.",
+    ),
+    ("服务器头披露 {}，披露版本落在该漏洞的已知受影响区间（发行版可能已回移植修复）",
+        "The server header discloses {}; the disclosed version falls within the known affected range of this vulnerability (distro fixes may have been backported)"),
+    ("Nginx DNS 解析器缓冲区越界写入",
+        "Nginx DNS resolver out-of-bounds write"),
+    (
+        "nginx resolver 指令使用的 DNS 解析器存在 1 字节越界写入，可能导致内存破坏甚至远程代码执行。仅当配置了 resolver 指令（正向代理 / 动态解析场景）时受影响。",
+        "The DNS resolver used by the nginx resolver directive has a 1-byte out-of-bounds write that may lead to memory corruption or even remote code execution. Only affected when a resolver directive is configured (forward proxy / dynamic resolution setups).",
+    ),
+    (
+        "升级 nginx 至 1.20.1（稳定分支）或 1.21.0（主线）及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade nginx to 1.20.1 (stable branch) or 1.21.0 (mainline) or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
+    ("Nginx HTTP/2 拒绝服务漏洞族",
+        "Nginx HTTP/2 denial-of-service vulnerabilities"),
+    (
+        "HTTP/2 协议实现存在多种资源耗尽类缺陷（Data Dribble、Resource Loop 等），恶意客户端可用少量连接耗尽服务器内存或 CPU。",
+        "The HTTP/2 implementation has several resource-exhaustion flaws (Data Dribble, Resource Loop, etc.); a malicious client can exhaust server memory or CPU with a few connections.",
+    ),
+    (
+        "升级 nginx 至 1.16.1 或 1.17.3 及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade nginx to 1.16.1 or 1.17.3 or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
+    ("Nginx Range 过滤模块整数溢出",
+        "Nginx range filter integer overflow"),
+    (
+        "Range 过滤模块存在整数溢出，特制请求可读取响应缓冲区附近的内存内容（最多约 4KB），可能泄露敏感信息。",
+        "The range filter module has an integer overflow; a crafted request can read memory near the response buffer (up to ~4KB), potentially leaking sensitive data.",
+    ),
+    (
+        "升级 nginx 至 1.12.1 或 1.13.3 及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade nginx to 1.12.1 or 1.13.3 or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
+    ("Apache HTTP Server 路径遍历与潜在远程代码执行",
+        "Apache HTTP Server path traversal and potential remote code execution"),
+    (
+        "路径规范化缺陷可被用于映射到文档根目录之外的文件；启用 mod_cgi / mod_cgid 时可进一步导致远程代码执行。该漏洞曾被在野利用。",
+        "A path normalization flaw allows mapping to files outside the document root; with mod_cgi / mod_cgid enabled it can lead to remote code execution. Exploited in the wild.",
+    ),
+    (
+        "升级 Apache HTTP Server 至 2.4.51 及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade Apache HTTP Server to 2.4.51 or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
+    ("Apache HTTP Server 内存泄露（Optionsbleed）",
+        "Apache HTTP Server memory leak (Optionsbleed)"),
+    (
+        "受损的 .htaccess（Options / LimitRequestBody 配置于 <If> 段）可触发内存泄露，响应头中泄露服务器内存内容。",
+        "A broken .htaccess (Options / LimitRequestBody inside <If> blocks) can trigger a memory leak that exposes server memory contents in response headers.",
+    ),
+    (
+        "升级 Apache HTTP Server 至 2.4.28（或 2.2.35）及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade Apache HTTP Server to 2.4.28 (or 2.2.35) or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
+    ("Apache HTTP Server mod_proxy HTTP 请求走私",
+        "Apache HTTP Server mod_proxy HTTP request smuggling"),
+    (
+        "启用 mod_proxy 并配合 RewriteRule / ProxyPassMatch 的特定配置下，特制请求可造成 HTTP 请求走私，可能导致访问控制绕过或缓存投毒。",
+        "With mod_proxy enabled in certain RewriteRule / ProxyPassMatch configurations, crafted requests can cause HTTP request smuggling, potentially bypassing access controls or poisoning caches.",
+    ),
+    (
+        "升级 Apache HTTP Server 至 2.4.56 及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade Apache HTTP Server to 2.4.56 or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
+    ("PHP-FPM 远程代码执行", "PHP-FPM remote code execution"),
+    (
+        "PHP-FPM 在特定 nginx 配置（fastcgi_split_path_info 未防御空字节）下存在缓冲区下溢，特制请求可直接远程代码执行。该漏洞曾被批量在野利用。",
+        "PHP-FPM has a buffer underflow under specific nginx configurations (fastcgi_split_path_info without null-byte guards); crafted requests achieve direct remote code execution. Mass-exploited in the wild.",
+    ),
+    (
+        "升级 PHP 至 7.1.33 / 7.2.24 / 7.3.11 对应分支修复版及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade PHP to the fixed version of the corresponding branch (7.1.33 / 7.2.24 / 7.3.11) or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
+    ("PHP CGI 参数注入远程代码执行",
+        "PHP CGI argument injection remote code execution"),
+    (
+        "Windows 下以 CGI 模式运行 PHP 时，字符编码 best-fit 转换可把参数注入到 php-cgi 命令行，导致远程代码执行。该漏洞曾被批量在野利用。",
+        "When PHP runs in CGI mode on Windows, best-fit character-encoding conversion can inject arguments into the php-cgi command line, leading to remote code execution. Mass-exploited in the wild.",
+    ),
+    (
+        "升级 PHP 至 8.1.29 / 8.2.20 / 8.3.8 对应分支修复版及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade PHP to the fixed version of the corresponding branch (8.1.29 / 8.2.20 / 8.3.8) or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
+    ("OpenSSL ChangeCipherSpec 中间人漏洞",
+        "OpenSSL ChangeCipherSpec man-in-the-middle vulnerability"),
+    (
+        "处理 ChangeCipherSpec 消息的逻辑缺陷允许中间人降级连接并解密 / 篡改客户端与服务器之间的流量。",
+        "A flaw in ChangeCipherSpec message handling lets a man-in-the-middle downgrade the connection and decrypt or tamper with traffic between client and server.",
+    ),
+    (
+        "升级 OpenSSL 至 0.9.8za / 1.0.0m / 1.0.1i 对应分支修复版及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade OpenSSL to the fixed version of the corresponding branch (0.9.8za / 1.0.0m / 1.0.1i) or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
+    ("OpenSSL 大数运算无限循环拒绝服务",
+        "OpenSSL bignum infinite-loop denial of service"),
+    (
+        "解析特制证书 / 密钥时 BN_mod 系列函数可能进入无限循环，恶意输入可挂死服务器进程（TLS 握手、证书校验路径均受影响）。",
+        "BN_mod-family functions can enter an infinite loop when parsing crafted certificates/keys; malicious input can hang the server process (TLS handshake and certificate verification paths are affected).",
+    ),
+    (
+        "升级 OpenSSL 至 1.0.2zd / 1.1.1n / 3.0.2 对应分支修复版及以上；发行版软件包请以发行版安全公告为准，确认已包含该修复。",
+        "Upgrade OpenSSL to the fixed version of the corresponding branch (1.0.2zd / 1.1.1n / 3.0.2) or later; for distro packages, follow the distro security advisory and confirm the fix is included.",
+    ),
 ];

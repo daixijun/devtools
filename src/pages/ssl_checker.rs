@@ -10,8 +10,8 @@
 
 use devtools::i18n::t;
 use devtools::tools::ssl_checker::{
-    is_valid_domain, normalize_domain_input, CertificateChainNode, HstsInfo, SecurityCheck,
-    SecurityVulnerability, SslInfo,
+    is_valid_domain, normalize_domain_input, CertificateChainNode, ConnectedVia, HostsBindingInfo,
+    HstsInfo, SecurityCheck, SecurityVulnerability, SslInfo,
 };
 use futures::StreamExt as _;
 use gpui::{
@@ -25,6 +25,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     ActiveTheme as _, Disableable as _, Sizable as _,
 };
+use std::net::IpAddr;
 
 use crate::components::{notify, ui};
 
@@ -163,6 +164,8 @@ impl SeverityFilter {
 
 pub struct SslChecker {
     domain_input: Entity<InputState>,
+    /// 可选直连 IP（curl --resolve 语义，模拟 hosts 绑定）：空 = 系统解析
+    ip_input: Entity<InputState>,
     loading: bool,
     /// 检测代次：回填时序号不符即丢弃（检测期间 Enter / 最近记录可再次触发）
     check_seq: u64,
@@ -182,19 +185,20 @@ impl SslChecker {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let domain_input = ui::new_input(window, cx);
-        // Enter 触发检测
-        cx.subscribe_in(
-            &domain_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
+        let ip_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t("可选，留空按系统解析")));
+        // Enter 触发检测（域名与指定 IP 两个输入框都可回车发起）
+        for input in [&domain_input, &ip_input] {
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.start_check(window, cx);
                 }
-            },
-        )
-        .detach();
+            })
+            .detach();
+        }
         Self {
             domain_input,
+            ip_input,
             loading: false,
             check_seq: 0,
             error: None,
@@ -230,10 +234,24 @@ impl SslChecker {
             return;
         }
         if domain != raw {
-            self.domain_input.update(cx, |state, cx| {
-                state.set_value(domain.clone(), window, cx);
-            });
+            self.domain_input
+                .update(cx, |state, cx| state.set_value(domain.clone(), window, cx));
         }
+        // 指定 IP（可选）：等价临时 hosts 绑定，SNI 与证书校验仍按域名；
+        // 留空 = 系统解析（受本机 hosts 影响）
+        let raw_ip = self.ip_input.read(cx).value().trim().to_string();
+        let target_ip = if raw_ip.is_empty() {
+            None
+        } else {
+            match raw_ip.parse::<IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => {
+                    self.error = Some(t("请输入有效的 IP 地址").to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
 
         self.loading = true;
         self.check_seq += 1;
@@ -243,7 +261,7 @@ impl SslChecker {
         cx.notify();
 
         let mut rx = crate::core_rt::submit(cx, async move {
-            devtools::tools::ssl_checker::check_ssl_info(domain).await
+            devtools::tools::ssl_checker::check_ssl_info(domain, target_ip).await
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Some(result) = rx.next().await {
@@ -329,7 +347,8 @@ impl SslChecker {
             .disabled(self.loading)
             .on_click(cx.listener(|this, _ev, window, cx| this.start_check(window, cx)));
 
-        // 「域名: | https:// | [输入框] | [开始检测]」一行
+        // 「域名: | https:// | [输入框] | [开始检测]」一行；标签与前缀芯片定宽，
+        // 让下方「指定 IP」行的输入框左缘与域名行对齐
         let input_row = div()
             .flex()
             .flex_wrap()
@@ -338,6 +357,7 @@ impl SslChecker {
             .child(
                 div()
                     .flex_none()
+                    .w(px(80.))
                     .text_size(px(14.))
                     .text_color(theme.colors.foreground)
                     .child(t("域名:")),
@@ -345,6 +365,9 @@ impl SslChecker {
             .child(
                 div()
                     .flex_none()
+                    .w(px(84.))
+                    .flex()
+                    .justify_center()
                     .px_2p5()
                     .py_2()
                     .text_size(px(13.))
@@ -360,6 +383,28 @@ impl SslChecker {
                     .child(Input::new(&self.domain_input)),
             )
             .child(check_button);
+
+        // 「指定 IP」行：留空 = 系统解析；填写后等价临时 hosts 绑定（curl --resolve）
+        let ip_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(80.))
+                    .text_size(px(14.))
+                    .text_color(theme.colors.foreground)
+                    .child(t("指定 IP:")),
+            )
+            .child(div().flex_none().w(px(84.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.))
+                    .child(Input::new(&self.ip_input)),
+            );
 
         let hint = div()
             .flex()
@@ -381,10 +426,15 @@ impl SslChecker {
                     .child(self.example_chip("www.example.com", cx))
                     .child(t("、"))
                     .child(self.example_chip("api.example.com", cx)),
-            );
+            )
+            .child(ui::hint_text(
+                t("指定 IP 仅改变连接目标，SNI 与证书校验仍按域名进行（模拟 hosts 绑定）；点击最近记录检测时会保留此 IP"),
+                cx,
+            ));
 
         let mut input_card = ui::card(cx)
             .child(input_row)
+            .child(ip_row)
             .child(hint)
             .when_some(self.error.clone(), |card, err| {
                 card.child(ui::error_banner(&err, cx))
@@ -534,10 +584,33 @@ impl SslChecker {
             .child(ui::copy_button("ssl-ov-domain", info.domain.clone()))];
 
         if let Some(ip) = &info.server_ip {
-            left_rows.push(
-                ui::info_row(t("服务器 IP"), ip.clone(), cx)
+            // 来源徽章：指定 IP / hosts 绑定会改变「结果属于谁」，在 IP 旁显式标注
+            let source =
+                info.hosts_binding
+                    .as_ref()
+                    .and_then(|binding| match binding.connected_via {
+                        ConnectedVia::Specified | ConnectedVia::Hosts => {
+                            Some(source_badge(binding.connected_via, cx))
+                        }
+                        ConnectedVia::System | ConnectedVia::Unknown => None,
+                    });
+            left_rows.push(kv_row_value(
+                t("服务器 IP"),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(13.))
+                            .child(ip.clone()),
+                    )
+                    .children(source)
                     .child(ui::copy_button("ssl-ov-ip", ip.clone())),
-            );
+                cx,
+            ));
         }
         if let Some(server_info) = &info.server_info {
             left_rows.push(ui::info_row(t("服务器版本"), server_info.clone(), cx));
@@ -704,6 +777,38 @@ impl SslChecker {
         // 证书过期/自签名/域名不匹配等标准验证失败也会拿到完整诊断，
         // 失败原因必须显式呈现，不能让用户误以为是正常结果
         let mut overview = div().flex().flex_col().gap_3();
+        // 连接来源横幅：指定 IP / hosts 绑定都会改变「这次检测连的谁」，
+        // 放在最前面显式呈现，避免把本地覆盖的结果误读成公网状态
+        if let Some(binding) = info.hosts_binding.as_ref() {
+            match binding.connected_via {
+                ConnectedVia::Specified => {
+                    overview = overview.child(ui::info_banner(
+                        &format!(
+                            "{} {}{}{}",
+                            t("已指定检测 IP"),
+                            info.server_ip.as_deref().unwrap_or("-"),
+                            t("："),
+                            t("本次检测直接连接该地址，SNI 与证书校验仍按域名进行")
+                        ),
+                        cx,
+                    ));
+                }
+                ConnectedVia::Hosts => {
+                    let bound = binding.bound_ips.first().map(String::as_str).unwrap_or("-");
+                    overview = overview.child(ui::warning_banner(
+                        &format!(
+                            "{}{}{}{}",
+                            t("本机 hosts 已绑定该域名，本次检测实际连接的是 hosts 绑定的 IP"),
+                            t("："),
+                            bound,
+                            t("，以下结果可能不代表该域名在公共网络上的服务")
+                        ),
+                        cx,
+                    ));
+                }
+                ConnectedVia::System | ConnectedVia::Unknown => {}
+            }
+        }
         if let Some(errors) = &info.handshake_validation_errors {
             let mut warnings = ui::card(cx).child(ui::card_header(t("握手验证"), cx));
             for e in errors {
@@ -711,13 +816,18 @@ impl SslChecker {
             }
             overview = overview.child(warnings);
         }
-        overview.child(
+        overview = overview.child(
             div()
                 .flex()
                 .gap_3()
                 .child(left.flex_1())
                 .child(right.flex_1()),
-        )
+        );
+        // hosts 绑定与解析卡：说清「这次到底连的谁」
+        overview = overview.when_some(info.hosts_binding.as_ref(), |overview, binding| {
+            overview.child(render_hosts_binding(binding, info.server_ip.as_deref(), cx))
+        });
+        overview
     }
 
     // -----------------------------------------------------------------------
@@ -1444,7 +1554,7 @@ impl SslChecker {
             .child(ui::card_header(t("检测总结"), cx))
             .child(summary_grid)
             .child(ui::hint_text(
-                t("ℹ️ 本列表仅包含可通过远程握手证据确认的安全发现：除协议、套件与证书外，还含 Heartbleed 心跳回显、安全重协商与 DH 参数强度的专项探测。依赖服务器软件版本的漏洞（如 CCS 注入/CVE-2014-0224、各类 Padding Oracle）无法远程可靠判定，不在列表中，请以服务器软件补丁状态为准。"),
+                t("ℹ️ 发现项分两类：一类由远程握手证据直接确认（协议、套件、证书、Heartbleed 回显、安全重协商与 DH 参数强度专项探测）；另一类基于服务器头披露的软件版本，在线匹配 NVD 的 CVE 受影响区间数据（Nginx/Apache/PHP/OpenSSL，类别标注「Web 服务」；在线不可用时回退内置快照）——仅代表披露版本落在受影响区间，发行版可能已回移植修复，请以发行版安全公告为准。依赖协议实现的漏洞（如各类 Padding Oracle）无法远程可靠判定，不在列表中。"),
                 cx,
             ));
 
@@ -1455,7 +1565,7 @@ impl SslChecker {
             .child(ui::hint_text(
                 &format!(
                     "{} {} {}",
-                    t("基于真实握手探测确认的安全发现共"),
+                    t("基于远程探测与版本披露匹配的安全发现共"),
                     vulns.len(),
                     t("项，每项均附观测证据")
                 ),
@@ -1819,6 +1929,138 @@ fn kv_row_value(label: &str, value: impl IntoElement, cx: &App) -> Div {
         .child(div().flex_1().min_w(px(0.)).child(value))
 }
 
+/// 连接来源徽章：指定 IP / hosts 绑定 / 系统解析 / 未知。
+fn source_badge(via: ConnectedVia, cx: &App) -> Div {
+    let (text, tone) = match via {
+        ConnectedVia::Specified => (t("指定 IP"), Tone::Primary),
+        ConnectedVia::Hosts => (t("hosts 绑定"), Tone::Warning),
+        ConnectedVia::System => (t("系统解析"), Tone::Muted),
+        ConnectedVia::Unknown => (t("未知"), Tone::Muted),
+    };
+    ui::badge(text, tone_color(tone, cx))
+}
+
+/// hosts 绑定与解析卡：hosts 文件/绑定、本机解析、公共 DNS、一致性、本次连接来源。
+/// 「一致」= 本机解析与公共 DNS 有交集；CDN / 内外网分离解析下不一致属正常，
+/// 仅作提示不出警告。
+fn render_hosts_binding(binding: &HostsBindingInfo, connected_ip: Option<&str>, cx: &App) -> Div {
+    let muted = cx.theme().colors.muted_foreground;
+    let mono_ips = |ips: &[String]| {
+        div()
+            .font_family("Menlo")
+            .text_size(px(13.))
+            .child(ips.join(", "))
+    };
+    let dash = || {
+        div()
+            .text_size(px(12.))
+            .text_color(muted)
+            .child("-")
+            .into_any_element()
+    };
+
+    let rows = vec![
+        kv_row_value(
+            t("hosts 文件"),
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(13.))
+                        .child(binding.hosts_path.clone()),
+                )
+                .when(!binding.hosts_readable, |row| {
+                    row.child(ui::badge(t("不可读"), tone_color(Tone::Warning, cx)))
+                }),
+            cx,
+        ),
+        kv_row_value(
+            t("hosts 绑定"),
+            if binding.bound_ips.is_empty() {
+                ui::badge(t("未绑定"), tone_color(Tone::Muted, cx)).into_any_element()
+            } else {
+                mono_ips(&binding.bound_ips).into_any_element()
+            },
+            cx,
+        ),
+        kv_row_value(
+            t("本机解析"),
+            if binding.local_ips.is_empty() {
+                dash()
+            } else {
+                mono_ips(&binding.local_ips).into_any_element()
+            },
+            cx,
+        ),
+        kv_row_value(
+            t("公共 DNS"),
+            match &binding.public_ips {
+                None => ui::badge(t("未能查询"), tone_color(Tone::Warning, cx)).into_any_element(),
+                Some(ips) if ips.is_empty() => {
+                    ui::badge(t("无记录"), tone_color(Tone::Muted, cx)).into_any_element()
+                }
+                Some(ips) => div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(mono_ips(ips))
+                    .when_some(binding.public_resolver.as_deref(), |row, server| {
+                        row.child(div().text_size(px(11.)).text_color(muted).child(format!(
+                            "{}{}{}",
+                            t("（"),
+                            server,
+                            t("）")
+                        )))
+                    })
+                    .into_any_element(),
+            },
+            cx,
+        ),
+        kv_row_value(
+            t("一致性"),
+            match binding.consistency() {
+                Some(true) => {
+                    ui::badge(t("一致"), tone_color(Tone::Success, cx)).into_any_element()
+                }
+                Some(false) => {
+                    ui::badge(t("不一致"), tone_color(Tone::Warning, cx)).into_any_element()
+                }
+                None => dash(),
+            },
+            cx,
+        ),
+        kv_row_value(
+            t("本次检测连接"),
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(13.))
+                        .child(connected_ip.unwrap_or("-").to_string()),
+                )
+                .child(source_badge(binding.connected_via, cx)),
+            cx,
+        ),
+    ];
+
+    ui::card(cx)
+        .child(ui::card_header(t("hosts 绑定与解析"), cx))
+        .child(ui::info_rows(rows, cx))
+        .child(ui::hint_text(
+            t("「不一致」常见于 CDN 智能解析、内外网分离解析或 DNS 劫持，请结合网络环境判断"),
+            cx,
+        ))
+}
+
 /// 支持/不支持 徽章行（None 显示 -）。
 fn support_row(label: &str, supported: Option<bool>, cx: &App) -> Div {
     let theme = cx.theme().clone();
@@ -2032,6 +2274,7 @@ fn category_label(category: &str) -> String {
         "key-exchange" => t("密钥交换").to_string(),
         "handshake" => t("握手").to_string(),
         "policy" => t("安全策略").to_string(),
+        "web-service" => t("Web 服务").to_string(),
         other => other.to_string(),
     }
 }

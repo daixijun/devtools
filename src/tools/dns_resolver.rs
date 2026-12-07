@@ -204,8 +204,8 @@ fn resolve_server_ip(server: &str) -> Result<IpAddr, String> {
     addrs.into_iter().next().ok_or_else(invalid)
 }
 
-/// 面向单个服务器的解析器。
-fn build_resolver(ip: IpAddr) -> Result<TokioResolver, String> {
+/// 面向单个服务器的解析器（绕过 hosts 文件、只问该服务器；ssl_hosts 复用）。
+pub(crate) fn build_resolver(ip: IpAddr) -> Result<TokioResolver, String> {
     let config = ResolverConfig::from_name_servers(vec![NameServerConfig::udp_and_tcp(ip)]);
     let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
     let options = builder.options_mut();
