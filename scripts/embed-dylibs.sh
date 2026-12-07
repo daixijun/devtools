@@ -31,6 +31,13 @@ is_system_lib() {
   esac
 }
 
+# install_name_tool 改写 load command 必然使既有签名失效，会触发
+# "changes being made to the file will invalidate the code signature" 警告。
+# 改写前先摘签名（反正改完要统一 ad-hoc 重签），未签名的文件容错。
+strip_signature() {
+  codesign --remove-signature "$1" 2>/dev/null || true
+}
+
 mkdir -p "$FW"
 
 # ---- 1. 递归收集 dylib（按 basename 落位，实体经 cp -L 解析 symlink）----
@@ -44,6 +51,7 @@ while [ -n "${PENDING// /}" ]; do
       NAME="$(basename "$dep")"
       if [ ! -f "$FW/$NAME" ]; then
         cp -L "$dep" "$FW/$NAME"
+        strip_signature "$FW/$NAME"
         install_name_tool -id "@rpath/$NAME" "$FW/$NAME"
         echo "  + $NAME"
         NEXT="$NEXT $FW/$NAME"
@@ -56,6 +64,7 @@ done
 # ---- 2. 引用改写为 @rpath（主二进制与各 dylib 的非系统依赖逐条替换）----
 rewrite_refs() {
   local f="$1" dep
+  strip_signature "$f"
   while IFS= read -r dep; do
     is_system_lib "$dep" || install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$f"
   done < <(otool -L "$f" | awk 'NR>1 {print $1}')
