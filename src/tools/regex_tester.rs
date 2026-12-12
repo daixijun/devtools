@@ -511,7 +511,7 @@ struct CountingReplacer<'a> {
 }
 
 impl fancy_regex::Replacer for &mut CountingReplacer<'_> {
-    fn replace_append(&mut self, caps: &fancy_regex::Captures<'_>, dst: &mut String) {
+    fn replace_append(&mut self, caps: &fancy_regex::Captures<'_, str>, dst: &mut String) {
         self.count += 1;
         self.replacement.replace_append(caps, dst);
     }
@@ -1125,10 +1125,13 @@ mod tests {
     /// 模式合法但匹配超出回溯限制时，应报运行期错误而非「语法错误」。
     #[tokio::test]
     async fn pcre_match_limit_is_reported_as_runtime_error() {
-        // 含环视断言迫使进入回溯 VM，30 个 'a' + '!' 稳定触发默认 1_000_000 回溯上限
+        // fancy-regex 0.21 默认启用 seek 预过滤，原 `^(a+)+(?=\w)b$` 指数
+        // 回溯输入被引擎快速短路、不再触发上限。改用官方测试同款模式：
+        // `(a|b|ab)*(?>c)` 对不含 'c' 的长输入稳定驱动回溯 VM 撞上
+        // 默认 1_000_000 回溯上限（实测 0.21.0 触发）
         let result = test_regex(
-            r"^(a+)+(?=\w)b$".to_string(),
-            format!("{}!", "a".repeat(30)),
+            r"(?i)(a|b|ab)*(?>c)".to_string(),
+            "ab".repeat(29),
             default_flags(),
             "pcre".to_string(),
         )

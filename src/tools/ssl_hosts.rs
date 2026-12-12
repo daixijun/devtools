@@ -214,7 +214,10 @@ pub async fn probe_hosts_binding(domain: &str, ip_override: Option<IpAddr>) -> H
 
     let domain_owned = domain.to_string();
     let local_ips = tokio::task::spawn_blocking(move || {
-        dns_lookup::lookup_host(&domain_owned).unwrap_or_default()
+        // dns-lookup 4.0 起 lookup_host 返回迭代器，先收集为 Vec
+        dns_lookup::lookup_host(&domain_owned)
+            .map(|addrs| addrs.collect::<Vec<_>>())
+            .unwrap_or_default()
     })
     .await
     .unwrap_or_default();

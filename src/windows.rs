@@ -79,36 +79,45 @@ pub fn create_main_window(cx: &mut App, visible: bool) {
         use_display_p3: false,
     };
 
-    let opened = cx.open_window(options, |window, cx| {
-        crate::theme::observe_window_appearance(window, cx);
-        let view = cx.new(|cx| MainWindow::new(window, cx));
-        *slot_for_closure.borrow_mut() = Some(view.clone());
-        cx.new(|cx| Root::new(gpui::AnyView::from(view), window, cx))
-    });
+    // gpui 0.13：open_window 返回 Task<Result<...>>（异步完成），handle 的
+    // 记录与 close-to-tray 拦截挪入 spawn 的 await 之后
+    cx.spawn(async move |cx| {
+        let opened = cx
+            .open_window(options, move |window, cx| {
+                crate::theme::observe_window_appearance(window, cx);
+                let view = cx.new(|cx| MainWindow::new(window, cx));
+                *slot_for_closure.borrow_mut() = Some(view.clone());
+                cx.new(|cx| Root::new(gpui::AnyView::from(view), window, cx))
+            })
+            .await;
 
-    match opened {
-        Ok(handle) => {
-            // close-to-tray：拦截主窗口关闭请求
-            handle
-                .update(cx, |_, window, cx| {
-                    window.on_window_should_close(cx, |window, cx| {
-                        let config = crate::config_state::get(cx);
-                        if config.tray_enabled && config.close_to_tray {
-                            window_ctl::hide(window);
-                            false
-                        } else {
-                            cx.quit();
-                            true
-                        }
-                    });
-                })
-                .ok();
-            let wm = cx.global_mut::<WindowManager>();
-            wm.main = Some(handle);
-            wm.main_view = view_slot.borrow().clone();
+        match opened {
+            Ok(handle) => {
+                // close-to-tray：拦截主窗口关闭请求
+                handle
+                    .update(cx, |_, window, cx| {
+                        window.on_window_should_close(cx, |window, cx| {
+                            let config = crate::config_state::get(cx);
+                            if config.tray_enabled && config.close_to_tray {
+                                window_ctl::hide(window);
+                                false
+                            } else {
+                                cx.quit();
+                                true
+                            }
+                        });
+                    })
+                    .ok();
+                cx.update(|cx| {
+                    let wm = cx.global_mut::<WindowManager>();
+                    wm.main = Some(handle);
+                    wm.main_view = view_slot.borrow().clone();
+                });
+            }
+            Err(e) => eprintln!("创建主窗口失败: {}", e),
         }
-        Err(e) => eprintln!("创建主窗口失败: {}", e),
-    }
+    })
+    .detach();
 }
 
 /// 显示并聚焦主窗口。
@@ -226,18 +235,26 @@ pub fn open_about(cx: &mut App) {
         use_display_p3: false,
     };
 
-    let opened = cx.open_window(options, |window, cx| {
-        crate::theme::observe_window_appearance(window, cx);
-        let view = cx.new(|cx| AboutView::new(window, cx));
-        cx.new(|cx| Root::new(gpui::AnyView::from(view), window, cx))
-    });
+    // gpui 0.13：open_window 返回 Task，handle 记录挪入 spawn
+    cx.spawn(async move |cx| {
+        let opened = cx
+            .open_window(options, |window, cx| {
+                crate::theme::observe_window_appearance(window, cx);
+                let view = cx.new(|cx| AboutView::new(window, cx));
+                cx.new(|cx| Root::new(gpui::AnyView::from(view), window, cx))
+            })
+            .await;
 
-    match opened {
-        Ok(handle) => {
-            cx.global_mut::<WindowManager>().about = Some(handle);
+        match opened {
+            Ok(handle) => {
+                cx.update(|cx| {
+                    cx.global_mut::<WindowManager>().about = Some(handle);
+                });
+            }
+            Err(e) => eprintln!("打开关于窗口失败: {}", e),
         }
-        Err(e) => eprintln!("打开关于窗口失败: {}", e),
-    }
+    })
+    .detach();
 }
 
 /// 打开（或聚焦已存在的）「软件更新」窗口；窗口已存在时重新触发检查。
@@ -303,34 +320,42 @@ fn open_update_inner(cx: &mut App, ready: Option<&devtools::utils::updater::Rele
         use_display_p3: false,
     };
 
-    let opened = cx.open_window(options, |window, cx| {
-        crate::theme::observe_window_appearance(window, cx);
-        let view = match ready_version {
-            Some(version) => cx.new(|cx| UpdateView::new_ready(version, cx)),
-            None => cx.new(UpdateView::new),
-        };
-        *slot_for_closure.borrow_mut() = Some(view.clone());
-        cx.new(|cx| Root::new(gpui::AnyView::from(view), window, cx))
-    });
+    // gpui 0.13：open_window 返回 Task，handle 记录与关窗拦截挪入 spawn
+    cx.spawn(async move |cx| {
+        let opened = cx
+            .open_window(options, move |window, cx| {
+                crate::theme::observe_window_appearance(window, cx);
+                let view = match ready_version {
+                    Some(version) => cx.new(|cx| UpdateView::new_ready(version, cx)),
+                    None => cx.new(UpdateView::new),
+                };
+                *slot_for_closure.borrow_mut() = Some(view.clone());
+                cx.new(|cx| Root::new(gpui::AnyView::from(view), window, cx))
+            })
+            .await;
 
-    match opened {
-        Ok(handle) => {
-            // 关窗即取消下载：防止用户以为关掉了更新、后台却静默安装重启
-            let _ = handle.update(cx, |_, window, cx| {
-                window.on_window_should_close(cx, |_window, cx| {
-                    if let Some(view) = cx
-                        .try_global::<WindowManager>()
-                        .and_then(|wm| wm.update_view.clone())
-                    {
-                        view.update(cx, |this, _| this.request_cancel());
-                    }
-                    true // 允许关闭
+        match opened {
+            Ok(handle) => {
+                // 关窗即取消下载：防止用户以为关掉了更新、后台却静默安装重启
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.on_window_should_close(cx, |_window, cx| {
+                        if let Some(view) = cx
+                            .try_global::<WindowManager>()
+                            .and_then(|wm| wm.update_view.clone())
+                        {
+                            view.update(cx, |this, _| this.request_cancel());
+                        }
+                        true // 允许关闭
+                    });
                 });
-            });
-            let wm = cx.global_mut::<WindowManager>();
-            wm.update = Some(handle);
-            wm.update_view = view_slot.borrow().clone();
+                cx.update(|cx| {
+                    let wm = cx.global_mut::<WindowManager>();
+                    wm.update = Some(handle);
+                    wm.update_view = view_slot.borrow().clone();
+                });
+            }
+            Err(e) => eprintln!("打开软件更新窗口失败: {}", e),
         }
-        Err(e) => eprintln!("打开软件更新窗口失败: {}", e),
-    }
+    })
+    .detach();
 }

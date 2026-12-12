@@ -1,5 +1,5 @@
 use image::{self, DynamicImage, ImageFormat};
-use nom_exif::{EntryValue, ExifIter, MediaParser, MediaSource};
+use nom_exif::{EntryValue, MediaParser, MediaSource};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -92,93 +92,90 @@ fn read_heic_image(input_path: &Path) -> Result<DynamicImage, String> {
 
 /// 使用 nom-exif 提取详细的 EXIF 信息
 fn extract_exif_data(input_path: &Path) -> Result<Option<ExifData>, String> {
-    match MediaSource::file_path(input_path) {
+    // nom-exif 3.x：MediaSource::open 打开文件；无 EXIF 时 parse_exif 返回
+    // ExifNotFound 错误，与解析失败一并映射为 Ok(None)
+    match MediaSource::open(input_path) {
         Ok(ms) => {
-            if ms.has_exif() {
-                let mut parser = MediaParser::new();
-                match parser.parse::<File, _, ExifIter>(ms) {
-                    Ok(exif_iter) => {
-                        let mut exif_data = ExifData {
-                            make: None,
-                            model: None,
-                            datetime: None,
-                            exposure_time: None,
-                            f_number: None,
-                            iso: None,
-                            focal_length: None,
-                            software: None,
-                        };
-
-                        // 提取常见的 EXIF 字段
-                        for mut field in exif_iter {
-                            let tag_code = field.tag_code();
-                            match tag_code {
-                                // 相机制造商
-                                0x010F => {
-                                    if let Ok(make) = field.take_result() {
-                                        if let Some(make_str) = make.as_str() {
-                                            exif_data.make = Some(make_str.to_string());
-                                        }
+            let mut parser = MediaParser::new();
+            match parser.parse_exif(ms) {
+                Ok(exif_iter) => {
+                    let mut exif_data = ExifData {
+                        make: None,
+                        model: None,
+                        datetime: None,
+                        exposure_time: None,
+                        f_number: None,
+                        iso: None,
+                        focal_length: None,
+                        software: None,
+                    };
+                    // 提取常见的 EXIF 字段
+                    for field in exif_iter {
+                        let tag_code = field.tag().code();
+                        match tag_code {
+                            // 相机制造商
+                            0x010F => {
+                                if let Ok(make) = field.result() {
+                                    if let Some(make_str) = make.as_str() {
+                                        exif_data.make = Some(make_str.to_string());
                                     }
                                 }
-                                // 相机型号
-                                0x0110 => {
-                                    if let Ok(model) = field.take_result() {
-                                        if let Some(model_str) = model.as_str() {
-                                            exif_data.model = Some(model_str.to_string());
-                                        }
-                                    }
-                                }
-                                // 拍摄时间
-                                0x9003 => {
-                                    if let Ok(datetime) = field.take_result() {
-                                        if let Some(datetime_str) = datetime.as_str() {
-                                            exif_data.datetime = Some(datetime_str.to_string());
-                                        }
-                                    }
-                                }
-                                // 曝光时间
-                                0x829A => {
-                                    if let Ok(value) = field.take_result() {
-                                        exif_data.exposure_time = format_exif_value(&value);
-                                    }
-                                }
-                                // 光圈值
-                                0x829D => {
-                                    if let Ok(value) = field.take_result() {
-                                        exif_data.f_number = format_exif_value(&value);
-                                    }
-                                }
-                                // ISO 感光度
-                                0x8827 => {
-                                    if let Ok(value) = field.take_result() {
-                                        exif_data.iso = format_exif_value(&value);
-                                    }
-                                }
-                                // 焦距
-                                0x920A => {
-                                    if let Ok(value) = field.take_result() {
-                                        exif_data.focal_length = format_exif_value(&value);
-                                    }
-                                }
-                                // 处理软件
-                                0x0131 => {
-                                    if let Ok(software) = field.take_result() {
-                                        if let Some(software_str) = software.as_str() {
-                                            exif_data.software = Some(software_str.to_string());
-                                        }
-                                    }
-                                }
-                                _ => {}
                             }
+                            // 相机型号
+                            0x0110 => {
+                                if let Ok(model) = field.result() {
+                                    if let Some(model_str) = model.as_str() {
+                                        exif_data.model = Some(model_str.to_string());
+                                    }
+                                }
+                            }
+                            // 拍摄时间
+                            0x9003 => {
+                                if let Ok(datetime) = field.result() {
+                                    if let Some(datetime_str) = datetime.as_str() {
+                                        exif_data.datetime = Some(datetime_str.to_string());
+                                    }
+                                }
+                            }
+                            // 曝光时间
+                            0x829A => {
+                                if let Ok(value) = field.result() {
+                                    exif_data.exposure_time = format_exif_value(value);
+                                }
+                            }
+                            // 光圈值
+                            0x829D => {
+                                if let Ok(value) = field.result() {
+                                    exif_data.f_number = format_exif_value(value);
+                                }
+                            }
+                            // ISO 感光度
+                            0x8827 => {
+                                if let Ok(value) = field.result() {
+                                    exif_data.iso = format_exif_value(value);
+                                }
+                            }
+                            // 焦距
+                            0x920A => {
+                                if let Ok(value) = field.result() {
+                                    exif_data.focal_length = format_exif_value(value);
+                                }
+                            }
+                            // 处理软件
+                            0x0131 => {
+                                if let Ok(software) = field.result() {
+                                    if let Some(software_str) = software.as_str() {
+                                        exif_data.software = Some(software_str.to_string());
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-
-                        Ok(Some(exif_data))
                     }
-                    Err(_) => Ok(None), // 解析失败
+
+                    Ok(Some(exif_data))
                 }
-            } else {
-                Ok(None) // 没有 EXIF 数据
+                Err(_) => Ok(None), // 无 EXIF 或解析失败
             }
         }
         Err(_) => Ok(None), // 无法打开文件
@@ -188,13 +185,16 @@ fn extract_exif_data(input_path: &Path) -> Result<Option<ExifData>, String> {
 /// 格式化 EXIF 值为字符串
 fn format_exif_value(value: &EntryValue) -> Option<String> {
     match value {
-        EntryValue::URational(val) => Some(format!("{}/{}", val.0, val.1)),
+        EntryValue::URational(val) => Some(format!("{}/{}", val.numerator(), val.denominator())),
         EntryValue::U16(val) => Some(val.to_string()),
         EntryValue::U32(val) => Some(val.to_string()),
         EntryValue::Text(s) => Some(s.to_string()),
         EntryValue::Undefined(data) => Some(format!("{:?}", data)),
         EntryValue::URationalArray(rats) => {
-            let formatted: Vec<String> = rats.iter().map(|r| format!("{}/{}", r.0, r.1)).collect();
+            let formatted: Vec<String> = rats
+                .iter()
+                .map(|r| format!("{}/{}", r.numerator(), r.denominator()))
+                .collect();
             Some(formatted.join(", "))
         }
         EntryValue::U16Array(shorts) => {

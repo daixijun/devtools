@@ -23,6 +23,10 @@ impl gpui::Global for CoreHandle {}
 
 /// 启动后台 tokio Runtime（在独立线程 block_on 保活，Handle 存入 Global）。
 pub fn init(cx: &mut App) {
+    // reqwest 0.13 rustls-no-provider 模式要求进程级 crypto provider，
+    // 统一在运行时启动点安装 ring（幂等），所有经 core_rt 的 TLS 调用可见
+    devtools::ensure_ring_tls_provider();
+
     let (tx, rx) = std::sync::mpsc::channel::<Handle>();
     std::thread::Builder::new()
         .name("core-tokio-rt".into())

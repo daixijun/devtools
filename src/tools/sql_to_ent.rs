@@ -197,8 +197,9 @@ impl SqlToEntParser {
         let mut primary_keys = Vec::new();
 
         for constraint in constraints {
-            if let TableConstraint::PrimaryKey { columns, .. } = constraint {
-                for column in columns {
+            // sqlparser 0.64：PrimaryKey 变为元组变体，columns 元素为 IndexColumn
+            if let TableConstraint::PrimaryKey(pk) = constraint {
+                for column in &pk.columns {
                     if let sqlparser::ast::Expr::Identifier(ident) = &column.column.expr {
                         primary_keys.push(ident.value.clone());
                     }
@@ -216,17 +217,12 @@ impl SqlToEntParser {
         let mut foreign_keys = HashMap::new();
 
         for constraint in constraints {
-            if let TableConstraint::ForeignKey {
-                columns,
-                foreign_table,
-                referred_columns,
-                ..
-            } = constraint
-            {
+            // sqlparser 0.64：ForeignKey 变为元组变体（字段移入 ForeignKeyConstraint）
+            if let TableConstraint::ForeignKey(fk) = constraint {
                 if let (Some(column), Some(ref_column)) =
-                    (columns.first(), referred_columns.first())
+                    (fk.columns.first(), fk.referred_columns.first())
                 {
-                    let table_name = Self::extract_table_name_from_object(foreign_table);
+                    let table_name = Self::extract_table_name_from_object(&fk.foreign_table);
                     foreign_keys
                         .insert(column.value.clone(), (table_name, ref_column.value.clone()));
                 }
@@ -243,8 +239,10 @@ impl SqlToEntParser {
         let mut unique_constraints = Vec::new();
 
         for constraint in constraints {
-            if let TableConstraint::Unique { columns, .. } = constraint {
-                let column_names: Vec<String> = columns
+            // sqlparser 0.64：Unique 变为元组变体，columns 元素为 IndexColumn
+            if let TableConstraint::Unique(uc) = constraint {
+                let column_names: Vec<String> = uc
+                    .columns
                     .iter()
                     .filter_map(|c| {
                         if let sqlparser::ast::Expr::Identifier(ident) = &c.column.expr {
@@ -323,28 +321,17 @@ impl SqlToEntParser {
 
     /// Check if column has PRIMARY KEY constraint
     fn has_primary_key_constraint(options: &[ColumnOptionDef]) -> bool {
-        options.iter().any(|opt| {
-            matches!(
-                opt.option,
-                ColumnOption::Unique {
-                    is_primary: true,
-                    ..
-                }
-            )
-        })
+        // sqlparser 0.64：列级主键从 Unique{is_primary:true} 拆为独立变体
+        options
+            .iter()
+            .any(|opt| matches!(opt.option, ColumnOption::PrimaryKey(_)))
     }
 
     /// Check if column has UNIQUE constraint
     fn has_unique_constraint(options: &[ColumnOptionDef]) -> bool {
-        options.iter().any(|opt| {
-            matches!(
-                opt.option,
-                ColumnOption::Unique {
-                    is_primary: false,
-                    ..
-                }
-            )
-        })
+        options
+            .iter()
+            .any(|opt| matches!(opt.option, ColumnOption::Unique(_)))
     }
 
     /// Check if column has AUTO_INCREMENT constraint

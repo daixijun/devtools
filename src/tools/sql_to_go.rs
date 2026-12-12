@@ -223,8 +223,9 @@ impl SqlParser {
         let mut primary_keys = Vec::new();
 
         for constraint in constraints {
-            if let TableConstraint::PrimaryKey { columns, .. } = constraint {
-                for column in columns {
+            // sqlparser 0.64：PrimaryKey 变为元组变体，columns 元素为 IndexColumn
+            if let TableConstraint::PrimaryKey(pk) = constraint {
+                for column in &pk.columns {
                     if let sqlparser::ast::Expr::Identifier(ident) = &column.column.expr {
                         primary_keys.push(ident.value.clone());
                     }
@@ -242,8 +243,10 @@ impl SqlParser {
         let mut unique_constraints = Vec::new();
 
         for constraint in constraints {
-            if let TableConstraint::Unique { columns, name, .. } = constraint {
-                let column_names: Vec<String> = columns
+            // sqlparser 0.64：Unique 变为元组变体（字段移入 UniqueConstraint）
+            if let TableConstraint::Unique(uc) = constraint {
+                let column_names: Vec<String> = uc
+                    .columns
                     .iter()
                     .filter_map(|c| {
                         if let sqlparser::ast::Expr::Identifier(ident) = &c.column.expr {
@@ -253,7 +256,7 @@ impl SqlParser {
                         }
                     })
                     .collect();
-                let index_name = name.as_ref().map(|n| n.to_string());
+                let index_name = uc.name.as_ref().map(|n| n.to_string());
                 unique_constraints.push((index_name, column_names));
             }
         }
@@ -272,15 +275,14 @@ impl SqlParser {
         // that sqlparser supports.
 
         for constraint in constraints {
-            if let TableConstraint::Check {
-                name: Some(index_name),
-                ..
-            } = constraint
-            {
-                // For MySQL dialect, some CHECK constraints might represent indexes
-                // This is a simplified approach - in reality, we'd need to parse
-                // the check expression to extract column names
-                index_constraints.push((Some(index_name.to_string()), vec![]));
+            // sqlparser 0.64：Check 变为元组变体（字段移入 CheckConstraint）
+            if let TableConstraint::Check(check) = constraint {
+                if let Some(index_name) = &check.name {
+                    // For MySQL dialect, some CHECK constraints might represent indexes
+                    // This is a simplified approach - in reality, we'd need to parse
+                    // the check expression to extract column names
+                    index_constraints.push((Some(index_name.to_string()), vec![]));
+                }
             }
             // Other constraint types don't represent indexes
         }
@@ -349,28 +351,17 @@ impl SqlParser {
 
     /// Check if column has PRIMARY KEY constraint
     fn has_primary_key_constraint(options: &[ColumnOptionDef]) -> bool {
-        options.iter().any(|opt| {
-            matches!(
-                opt.option,
-                ColumnOption::Unique {
-                    is_primary: true,
-                    ..
-                }
-            )
-        })
+        // sqlparser 0.64：列级主键从 Unique{is_primary:true} 拆为独立变体
+        options
+            .iter()
+            .any(|opt| matches!(opt.option, ColumnOption::PrimaryKey(_)))
     }
 
     /// Check if column has UNIQUE constraint
     fn has_unique_constraint(options: &[ColumnOptionDef]) -> bool {
-        options.iter().any(|opt| {
-            matches!(
-                opt.option,
-                ColumnOption::Unique {
-                    is_primary: false,
-                    ..
-                }
-            )
-        })
+        options
+            .iter()
+            .any(|opt| matches!(opt.option, ColumnOption::Unique(_)))
     }
 
     /// Check if column has AUTO_INCREMENT constraint

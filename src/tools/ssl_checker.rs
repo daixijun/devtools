@@ -678,6 +678,14 @@ async fn raw_version_supported(target: &ScanTarget, port: u16, probe: ProbeVersi
         .is_some_and(|info| info.legacy_version == Some((probe.major, probe.minor)))
 }
 
+/// ring provider：项目统一 TLS provider（避免 aws-lc-rs 拉入 NASM/Go 构建依赖）。
+/// rustls 0.23.48 起因 ring 不支持后量子算法弃用 default_provider——
+/// SSL 诊断只探测既有服务器的握手能力，与后量子密钥交换无关，显式保留
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+}
+
 /// 用 rustls 以指定的协议版本（可选：再限定单个套件）完成真实握手（单次尝试）。
 /// 协议/套件支持与证书有效性无关（诊断场景正是证书有问题的服务器），
 /// 使用放行型验证器，验证失败不影响探测结果
@@ -687,7 +695,7 @@ async fn tls_handshake_once(
     versions: &[&'static rustls::SupportedProtocolVersion],
     only_suite: Option<rustls::SupportedCipherSuite>,
 ) -> ProbeOutcome<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
 
     let server_name = match ServerName::try_from(target.domain.to_string()) {
         Ok(name) => name,
@@ -748,7 +756,7 @@ async fn tls_handshake_succeeds(
 /// 候选表中 rustls（ring provider）能实际用于握手的 TLS 1.3 套件：(IANA 代码, 套件名, rustls 套件)。
 /// AES-CCM 等候选不在 ring provider 内，探测不到，直接排除
 fn tls13_candidate_suites() -> Vec<(u16, &'static str, rustls::SupportedCipherSuite)> {
-    let available = rustls::crypto::ring::default_provider().cipher_suites;
+    let available = ring_provider().cipher_suites;
     CANDIDATE_SUITES
         .iter()
         .filter(|(_, _, versions)| versions.contains(&"TLS 1.3"))
@@ -2305,7 +2313,7 @@ async fn check_http3_support(target: &ScanTarget, _port: u16) -> Result<bool, St
 
 async fn check_alpn_support(target: &ScanTarget, port: u16) -> Result<Vec<String>, String> {
     // Initialize crypto provider
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
 
     let server_name = match ServerName::try_from(target.domain.to_string()) {
         Ok(name) => name,
@@ -2476,7 +2484,7 @@ impl DiagnosticsCertVerifier {
     fn new(observations: Arc<HandshakeObservations>) -> Arc<Self> {
         let inner = WebPkiServerVerifier::builder_with_provider(
             Arc::new(trust_root_store()),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(ring_provider()),
         )
         .build()
         .expect("webpki 服务器验证器构建失败");
@@ -2592,9 +2600,11 @@ fn diagnostics_client_config_with(
     let observations = Arc::new(HandshakeObservations::default());
     let verifier = DiagnosticsCertVerifier::new(observations.clone());
     let builder = match only_suite {
-        None => rustls::ClientConfig::builder_with_protocol_versions(versions),
+        None => rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_protocol_versions(versions)
+            .expect("指定协议版本与 ring provider 套件兼容，必然有效"),
         Some(suite) => {
-            let mut provider = rustls::crypto::ring::default_provider();
+            let mut provider = ring_provider();
             provider.cipher_suites = vec![suite];
             rustls::ClientConfig::builder_with_provider(Arc::new(provider))
                 .with_protocol_versions(versions)
@@ -2625,7 +2635,7 @@ struct TlsSession {
 
 async fn check_tls_connection(target: &ScanTarget, port: u16) -> Result<TlsSession, String> {
     // Initialize crypto provider
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
 
     let server_name = match ServerName::try_from(target.domain.to_string()) {
         Ok(name) => name,

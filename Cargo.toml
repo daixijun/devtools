@@ -18,37 +18,38 @@ path = "src/main.rs"
 
 [dependencies]
 # UI 壳（gpui 系）。gpui 系精确 pin，升级需单独评估 breaking change：
-# gpui-pre 是 gpui 官方快照包；版本必须与 gpui-component 0.10.0 的 `=0.3.12` 锁定完全一致
-gpui = { package = "gpui-pre", version = "=0.3.12" }
+# gpui-pre 是 gpui 官方快照包；版本必须与 gpui-component 0.13.0 的 `=0.3.16` 锁定完全一致
+gpui = { package = "gpui-pre", version = "=0.3.16" }
 # syntect：代码编辑器语法高亮后端（SQL/Go/JSON 等，颜色跟随主题；升级 tree-sitter 后端时一并评估）
-gpui-component = { version = "0.10", features = ["syntect"] }
-gpui-kit-assets = "0.10"
-# gpui-base 与 gpui-component 0.10 同源锁定（SelectableText 等文本选择基建）
-gpui-base = "0.10"
+gpui-component = { version = "0.13", features = ["syntect"] }
+gpui-kit-assets = "0.13"
+# gpui-base 与 gpui-component 0.13 同源锁定（SelectableText 等文本选择基建）
+gpui-base = "0.13"
 
 # 数据与配置
 serde = { version = "1", features = ["derive"] }
 # preserve_order：键序保持插入序（与历史版本 JSON.stringify 行为一致，JWT 签名输入、TOML 序列化依赖此语义）
 serde_json = { version = "1", features = ["preserve_order"] }
-dirs = "6"
+dirs = "7"
 
 # 业务逻辑依赖（异步网络/证书/图片/加解密/格式解析）
 # TLS 统一 ring provider：rustls/tokio-rustls 关默认（默认 provider 是
-# aws-lc-rs，Windows 构建需 NASM/Go 工具链），reqwest 的 rustls-tls 系
-# feature 已强制 ring——三处一致，交叉编译零 C 依赖
+# aws-lc-rs，Windows 构建需 NASM/Go 工具链）。reqwest 0.13 的 `rustls`
+# feature 强制 aws-lc-rs，改用 `rustls-no-provider`——由业务层
+# ensure_ring_tls_provider 在启动时安装进程级 ring provider（交叉编译零 C 依赖）
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2", "system-proxy", "query"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 webpki-roots = "1.0"
-dns-lookup = "2"
+dns-lookup = "4"
 # DNS 查询原生实现：直接向指定服务器发 UDP/TCP 查询，不依赖外部 dig
 # （Windows 与多数 Linux 发行版默认没有 dig）。关默认特性——不读系统
 # resolv.conf、不带 TLS/DNSSEC（纯 Rust，无新增 C 依赖）
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio"] }
 openssl = { version = "0.10.73", features = ["vendored"] }
-x509-parser = "0.17"
-base64 = "0.21"
+x509-parser = "0.18"
+base64 = "0.23"
 time = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
@@ -61,12 +62,13 @@ heic-decoder = "0.1"
 oxipng = { version = "10", default-features = false, features = ["zopfli", "parallel"] }
 imagequant = "4"
 png = "0.18"
-nom-exif = { version = "2.5", features = ["async"] }
+nom-exif = "3.8"
 # 纯 Rust zip 解压（miniz_oxide deflate，无 C 依赖）：Windows 自更新与三平台托管 FFmpeg 下载共用
 zip = { version = "9", default-features = false, features = ["deflate"] }
 regex = "1.10"
-# 纯 Rust 回溯正则引擎（支持环视、反向引用与回溯上限，与 syntect 复用同版本，替代 C 库 pcre2）
-fancy-regex = "0.16"
+# 纯 Rust 回溯正则引擎（支持环视、反向引用与回溯上限，替代 C 库 pcre2）。
+# syntect 5.3 锁 fancy-regex 0.16，与我们的 0.21 双版本共存（互不交叉，仅多编译一个 crate）
+fancy-regex = "0.21"
 # RustCrypto 族：共用 digest 0.11 / cipher 0.5 基座，major 必须整体同升
 # （只升个别 crate 会变成两套 Digest trait 并存，编译失败）
 sha1 = "0.11"
@@ -80,12 +82,12 @@ ctr = "0.10"
 cfb-mode = "0.9"
 bcrypt = "0.19"
 serde_yaml = "0.9"
-toml = "0.8"
-sqlparser = "0.58"
+toml = "1.2"
+sqlparser = "0.64"
 
 # 系统集成；rfd = 文件对话框（批次 II/III 工具使用）
 # 全局快捷键功能已移除；共享配置中的 hotkey 字段仅为向后兼容保留
-rfd = "0.15"
+rfd = "0.18"
 futures = "0.3"
 sys-locale = "0.3"
 raw-window-handle = "0.6"
@@ -94,19 +96,19 @@ raw-window-handle = "0.6"
 # macOS 用 Metal（font-kit 字体栅格化）、Linux 需 wayland/x11 至少一个、
 # Windows 用 Win32+DirectWrite 无需额外 feature
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["wayland", "x11"] }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["wayland", "x11"] }
 # 应用内自更新：解压 tar.gz 安装包（flate2 走 miniz_oxide 纯 Rust，无 C 依赖）
 tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16" }
 # Windows：逐窗口显隐（ShowWindow/SetForegroundWindow）与开机自启（注册表 Run 键）
-windows-sys = { version = "0.60", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
-winreg = "0.55"
+winreg = "0.56"
 
 # 托盘与菜单：tray-icon 的 Linux 后端（muda）依赖 GTK 事件循环，与 gpui Linux
 # 自主事件循环不兼容（且 Wayland 无标准托盘协议）——托盘仅在 macOS/Windows 编译。
@@ -117,7 +119,7 @@ tray-icon = "0.28"
 
 # macOS：Metal 渲染后端（font-kit 字体栅格化）+ 窗口显隐 objc2
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit"] }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit"] }
 objc2 = "0.6"
 
 # Windows：exe 资源嵌入（应用图标，见 build.rs 与 assets/devtools.rc）

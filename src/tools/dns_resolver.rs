@@ -198,7 +198,9 @@ fn resolve_server_ip(server: &str) -> Result<IpAddr, String> {
         return Ok(ip);
     }
     let invalid = || format!("无效的 DNS 服务器地址: {}", server);
-    let mut addrs = dns_lookup::lookup_host(server).map_err(|_| invalid())?;
+    let mut addrs = dns_lookup::lookup_host(server)
+        .map_err(|_| invalid())?
+        .collect::<Vec<_>>();
     // 稳定排序保留同族地址的先后，只把 IPv4 提前，不依赖各平台的返回顺序
     addrs.sort_by_key(|ip| ip.is_ipv6());
     addrs.into_iter().next().ok_or_else(invalid)
@@ -699,14 +701,16 @@ mod tests {
 
         // TXT：每段字符串各加引号、空格分隔，内部的引号与反斜杠转义
         assert_eq!(
-            format_rdata(&RData::TXT(TXT::new(vec!["v=spf1 -all".to_string()]))).as_deref(),
+            format_rdata(&RData::TXT(
+                TXT::try_new(vec!["v=spf1 -all".as_bytes()].into_iter()).unwrap()
+            ))
+            .as_deref(),
             Some("\"v=spf1 -all\"")
         );
         assert_eq!(
-            format_rdata(&RData::TXT(TXT::new(vec![
-                "a\"b\\c".to_string(),
-                "d e".to_string()
-            ])))
+            format_rdata(&RData::TXT(
+                TXT::try_new(vec!["a\"b\\c".as_bytes(), "d e".as_bytes()].into_iter()).unwrap()
+            ))
             .as_deref(),
             Some("\"a\\\"b\\\\c\" \"d e\"")
         );
