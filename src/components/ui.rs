@@ -8,7 +8,7 @@
 //! `radius_lg`，等宽统一 Menlo。
 
 use gpui::{
-    div, px, App, AppContext as _, ClipboardItem, Div, Entity, InteractiveElement as _,
+    div, px, App, AppContext as _, ClipboardItem, Div, ElementId, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
 };
 use gpui_base::SelectableText;
@@ -406,8 +406,13 @@ pub fn copy_button(id: &'static str, value: impl Into<SharedString>) -> Clipboar
 }
 
 /// 主结果复制按钮（结果卡头部）：primary 蓝色，与 base64 等工具页一致；
-/// 点击写入剪贴板并弹出「已复制」toast。
-pub fn copy_result_button(id: &'static str, label: &str, value: impl Into<SharedString>) -> Button {
+/// 点击写入剪贴板并弹出「已复制」toast。id 接受任意 ElementId 来源
+/// （如动态拼出的 SharedString）
+pub fn copy_result_button(
+    id: impl Into<ElementId>,
+    label: &str,
+    value: impl Into<SharedString>,
+) -> Button {
     let value = value.into();
     Button::new(id)
         .label(label)

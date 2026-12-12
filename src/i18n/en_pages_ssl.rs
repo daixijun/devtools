@@ -230,4 +230,24 @@ pub const EN_PAGES_SSL: &[(&str, &str)] = &[
         "ℹ️ 发现项分两类：一类由远程握手证据直接确认（协议、套件、证书、Heartbleed 回显、安全重协商与 DH 参数强度专项探测）；另一类基于服务器头披露的软件版本，在线匹配 NVD 的 CVE 受影响区间数据（Nginx/Apache/PHP/OpenSSL，类别标注「Web 服务」；在线不可用时回退内置快照）——仅代表披露版本落在受影响区间，发行版可能已回移植修复，请以发行版安全公告为准。依赖协议实现的漏洞（如各类 Padding Oracle）无法远程可靠判定，不在列表中。",
         "ℹ️ Findings come from two sources: direct remote handshake evidence (protocols, cipher suites, certificates, plus dedicated probes for the Heartbleed heartbeat echo, secure renegotiation and DH parameter strength), and matching disclosed server software versions against NVD's online CVE affected-range data (Nginx/Apache/PHP/OpenSSL, categorized as \"Web Service\"; falls back to a built-in snapshot when offline) — the latter only means the disclosed version falls in an affected range; distros may have backported fixes, so refer to their security advisories. Vulnerabilities that depend on protocol implementation details (such as padding-oracle variants) cannot be reliably determined remotely and are not listed.",
     ),
+    // ---- 客户端兼容（ssl_checker.rs）----
+    ("客户端兼容", "Client Compatibility"),
+    ("客户端兼容性（模拟真实握手）", "Client Compatibility (Simulated Handshakes)"),
+    ("未获取到客户端兼容性信息", "No client compatibility information"),
+    ("支持", "Supported"),
+    ("协商套件", "Negotiated Cipher"),
+    (
+        "按各系统的 TLS 版本与加密套件画像向服务器发起真实握手：若服务器拒绝了该客户端的全部组合，对应设备将无法连接此站点",
+        "Performs real handshakes using each system's TLS version and cipher-suite profile: if the server rejects every combination, that device cannot connect to this site",
+    ),
+    (
+        "现代浏览器（Chrome / Firefox / Safari 最新）",
+        "Modern browsers (latest Chrome / Firefox / Safari)",
+    ),
+    // ---- 信任锚节点（ssl_checker.rs）----
+    ("客户端信任库", "Client Trust Store"),
+    (
+        "证书链锚定到此受信任根；根证书由客户端信任库提供，服务器无需发送",
+        "The chain anchors to this trusted root; the root certificate comes from the client trust store and the server doesn't need to send it",
+    ),
 ];

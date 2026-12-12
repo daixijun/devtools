@@ -1,5 +1,8 @@
 use crate::i18n::{t, tf};
-use crate::tools::cert_chain_utils::{determine_chain_level, is_self_signed, issuer_in_chain};
+use crate::tools::cert_chain_utils::{
+    build_chain, ca_and_path_len, determine_chain_level, find_trust_anchor, is_self_signed,
+    PathInput, PathTerminal,
+};
 use crate::tools::ssl_hosts::probe_hosts_binding;
 pub use crate::tools::ssl_hosts::{ConnectedVia, HostsBindingInfo};
 use crate::tools::ssl_service_cves::service_cve_findings_online;
@@ -131,6 +134,8 @@ pub struct SslInfo {
     pub security_checks: Option<Vec<SecurityCheck>>,
     /// 本机 hosts 绑定与解析观测（成功检测时恒为 Some）
     pub hosts_binding: Option<HostsBindingInfo>,
+    /// 模拟低版本客户端（老系统/老浏览器）的握手兼容性矩阵
+    pub client_compatibility: Option<Vec<ClientCompatibility>>,
 }
 
 /// HSTS（Strict-Transport-Security）响应头解析结果
@@ -773,6 +778,332 @@ async fn probe_tls13_suites(target: &ScanTarget, port: u16) -> Vec<CipherSuite> 
         }
     }
     accepted
+}
+
+// ---------------------------------------------------------------------------
+// 模拟低版本客户端握手兼容性
+// ---------------------------------------------------------------------------
+
+/// 一个模拟客户端的能力画像（近似画像：TLS 版本与加密套件取自该客户端发布时的
+/// 默认配置，用于判断「老设备能否连上」）。versions 从新到旧。
+struct ClientProfile {
+    /// 展示名称（中文原文，经 t() 本地化）
+    name: &'static str,
+    /// 支持的 TLS 版本（新 → 旧）
+    versions: &'static [&'static str],
+    /// 客户端默认提供的加密套件（Wire 名称，与 CANDIDATE_SUITES 对应）
+    suites: &'static [&'static str],
+}
+
+/// 客户端兼容性检测结果：按该客户端的真实握手画像发 ClientHello，
+/// 服务器能否协商成功
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ClientCompatibility {
+    /// 客户端展示名
+    pub client: String,
+    /// 服务器能否与该客户端完成握手
+    pub supported: bool,
+    /// 命中的协议版本
+    pub protocol: Option<String>,
+    /// 命中的加密套件
+    pub cipher: Option<String>,
+    /// 说明：支持时的协商结果；不支持时的拒绝原因
+    pub reason: String,
+}
+
+/// 各客户端画像的 TLS 1.2 现代套件组（ECDHE + AEAD/CBC）
+const MODERN_TLS12_SUITES: &[&str] = &[
+    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+    "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+    "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+    "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
+];
+
+/// 客户端画像表（老 → 新排序，便于阅读结果矩阵）。
+/// 画像为近似值：以各系统/浏览器默认启用集合为准，不包含需要手动开启的套件
+const CLIENT_PROFILES: &[ClientProfile] = &[
+    ClientProfile {
+        name: "Windows XP / IE 8",
+        versions: &["TLS 1.0"],
+        suites: &[
+            "TLS_RSA_WITH_RC4_128_MD5",
+            "TLS_RSA_WITH_RC4_128_SHA",
+            "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+            "TLS_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA",
+            "TLS_DHE_RSA_WITH_AES_128_CBC_SHA",
+        ],
+    },
+    ClientProfile {
+        name: "Windows 7 / IE 11",
+        versions: &["TLS 1.2", "TLS 1.1", "TLS 1.0"],
+        suites: &[
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+            "TLS_RSA_WITH_RC4_128_SHA",
+        ],
+    },
+    ClientProfile {
+        name: "Android 4.4",
+        versions: &["TLS 1.2", "TLS 1.1", "TLS 1.0"],
+        suites: &[
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
+            "TLS_DHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_DHE_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+        ],
+    },
+    ClientProfile {
+        name: "Android 5.0–6.0",
+        versions: &["TLS 1.2", "TLS 1.1", "TLS 1.0"],
+        suites: &[
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
+            "TLS_DHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_RSA_WITH_AES_256_CBC_SHA",
+        ],
+    },
+    ClientProfile {
+        name: "Android 7.0–9.0",
+        versions: &["TLS 1.2"],
+        suites: MODERN_TLS12_SUITES,
+    },
+    ClientProfile {
+        name: "Android 10+",
+        versions: &["TLS 1.3", "TLS 1.2"],
+        suites: &[
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+        ],
+    },
+    ClientProfile {
+        name: "iOS 9 / iOS 10",
+        versions: &["TLS 1.2", "TLS 1.1", "TLS 1.0"],
+        suites: &[
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_RSA_WITH_AES_256_CBC_SHA",
+        ],
+    },
+    ClientProfile {
+        name: "Java 8",
+        versions: &["TLS 1.2", "TLS 1.1", "TLS 1.0"],
+        suites: &[
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_DHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_DHE_RSA_WITH_AES_256_CBC_SHA",
+        ],
+    },
+    ClientProfile {
+        name: "Chrome 49",
+        versions: &["TLS 1.2", "TLS 1.1", "TLS 1.0"],
+        suites: MODERN_TLS12_SUITES,
+    },
+    ClientProfile {
+        name: "现代浏览器（Chrome / Firefox / Safari 最新）",
+        versions: &["TLS 1.3", "TLS 1.2"],
+        suites: &[
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+        ],
+    },
+];
+
+/// 单次握手尝试：指定版本下提供该客户端声明的套件（按候选表强弱序）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClientAttempt {
+    version: &'static str,
+    codes: Vec<u16>,
+}
+
+/// 客户端在各版本下的握手尝试序列（新版本在前；套件按候选表顺序；
+/// 无交集版本跳过）。纯计算，便于单测
+fn client_attempts(profile: &ClientProfile) -> Vec<ClientAttempt> {
+    let mut attempts = Vec::new();
+    for &version in profile.versions {
+        let codes: Vec<u16> = CANDIDATE_SUITES
+            .iter()
+            .filter(|(_, name, versions)| {
+                versions.contains(&version) && profile.suites.contains(name)
+            })
+            .map(|(code, _, _)| *code)
+            .collect();
+        if !codes.is_empty() {
+            attempts.push(ClientAttempt { version, codes });
+        }
+    }
+    attempts
+}
+
+/// 组装兼容性结果（命中结果注入，便于单测）
+fn client_compatibility_from(
+    profile: &ClientProfile,
+    hit: Option<(String, String)>,
+    attempts: &[ClientAttempt],
+) -> ClientCompatibility {
+    match hit {
+        Some((version, cipher)) => ClientCompatibility {
+            client: t(profile.name).to_string(),
+            supported: true,
+            reason: tf("握手成功：协商 {} / {}", &[&version, &cipher]),
+            protocol: Some(version),
+            cipher: Some(cipher),
+        },
+        None => ClientCompatibility {
+            client: t(profile.name).to_string(),
+            supported: false,
+            protocol: None,
+            cipher: None,
+            reason: match attempts.first() {
+                Some(first) => tf(
+                    "握手失败：服务器拒绝了该客户端的 {} 种协议/套件组合（最高尝试 {}）",
+                    &[&attempts.len().to_string(), first.version],
+                ),
+                None => t("该客户端声明的套件均不在探测候选表内").to_string(),
+            },
+        },
+    }
+}
+
+/// 按客户端画像做一次真实握手尝试，返回 (协议版本, 套件名)
+async fn attempt_client_handshake(
+    target: &ScanTarget,
+    port: u16,
+    attempt: &ClientAttempt,
+) -> Option<(String, String)> {
+    if attempt.version == "TLS 1.3" {
+        // TLS 1.3 用 rustls 逐套件握手（原始 ClientHello 只能带 x25519 占位公钥）
+        for (code, name, suite) in tls13_candidate_suites() {
+            if !attempt.codes.contains(&code) {
+                continue;
+            }
+            if tls_handshake_succeeds(target, port, &[&rustls::version::TLS13], Some(suite)).await {
+                return Some((attempt.version.to_string(), name.to_string()));
+            }
+        }
+        return None;
+    }
+
+    // TLS ≤ 1.2：原始 ClientHello 携带该客户端的套件列表
+    let probe = probe_version_by_name(attempt.version)?;
+    let opts = ClientHelloOptions {
+        probe,
+        cipher_codes: attempt.codes.clone(),
+        offer_zlib: probe != PROBE_SSL30,
+        include_sni: true,
+        include_sig_algs: probe == PROBE_TLS12,
+        ..Default::default()
+    };
+    let hello = build_client_hello(&target.domain, &opts);
+    let record = probe_tls_handshake(target, port, &hello).await?;
+    let info = parse_server_hello(&record)?;
+    // 必须精确匹配响应版本，且选中套件在客户端提供列表内
+    if info.legacy_version != Some((probe.major, probe.minor)) {
+        return None;
+    }
+    let picked = info.cipher_suite?;
+    if !attempt.codes.contains(&picked) {
+        return None;
+    }
+    let name = CANDIDATE_SUITES
+        .iter()
+        .find(|(code, _, _)| *code == picked)?
+        .1;
+    Some((attempt.version.to_string(), name.to_string()))
+}
+
+/// 按客户端画像逐版本尝试握手（新版本在前，命中即止）
+async fn probe_client_profile(
+    target: &ScanTarget,
+    port: u16,
+    profile: &ClientProfile,
+) -> ClientCompatibility {
+    let attempts = client_attempts(profile);
+    let mut hit = None;
+    for attempt in &attempts {
+        if let Some(found) = attempt_client_handshake(target, port, attempt).await {
+            hit = Some(found);
+            break;
+        }
+    }
+    client_compatibility_from(profile, hit, &attempts)
+}
+
+/// 全部客户端画像并发探测（共享并发限额，结果保持画像表顺序）
+async fn probe_client_compatibility(
+    target: &ScanTarget,
+    port: u16,
+    limiter: Arc<tokio::sync::Semaphore>,
+) -> Vec<ClientCompatibility> {
+    futures::future::join_all(CLIENT_PROFILES.iter().map(|profile| {
+        let target = target.clone();
+        let limiter = limiter.clone();
+        async move {
+            let _permit = limiter.acquire().await;
+            probe_client_profile(&target, port, profile).await
+        }
+    }))
+    .await
 }
 
 /// TLS 记录类型（RFC 5246 §6.2.1）与握手消息类型（RFC 5246 §7.4）
@@ -2518,25 +2849,33 @@ fn protocol_version_name(version: rustls::ProtocolVersion) -> String {
     }
 }
 
-fn build_certificate_chain(cert_chain_ders: &[Vec<u8>]) -> Result<CertificateChain, String> {
-    if cert_chain_ders.is_empty() {
+fn build_certificate_chain(server_ders: &[Vec<u8>]) -> Result<CertificateChain, String> {
+    if server_ders.is_empty() {
         return Err("No certificates in chain".to_string());
     }
-    let mut chain_errors = Vec::new();
 
-    // 一次性解析全部证书：info 用于展示，X509Certificate 用于链级别判定。
+    // 一次性解析全部服务器发送的证书（按 DER 去重）。
     // X509Certificate 借用 DER 缓冲，两者以相同下标平行保存。
     let mut infos: Vec<SslCertificate> = Vec::new();
     let mut x509s: Vec<X509Certificate> = Vec::new();
-    for (index, cert_der) in cert_chain_ders.iter().enumerate() {
-        match parse_certificate_with_x509(cert_der) {
+    let mut chain_errors: Vec<String> = Vec::new();
+    let mut seen_ders: Vec<&[u8]> = Vec::new();
+    let mut server_counter = 0usize;
+
+    for der in server_ders {
+        server_counter += 1;
+        if seen_ders.contains(&der.as_slice()) {
+            continue;
+        }
+        seen_ders.push(der);
+        match parse_certificate_with_x509(der) {
             Ok((info, cert)) => {
                 infos.push(info);
                 x509s.push(cert);
             }
             Err(e) => chain_errors.push(tf(
                 "解析证书 {} 时出错: {}",
-                &[&(index + 1).to_string(), &e],
+                &[&server_counter.to_string(), &e],
             )),
         }
     }
@@ -2544,37 +2883,42 @@ fn build_certificate_chain(cert_chain_ders: &[Vec<u8>]) -> Result<CertificateCha
         return Err(chain_errors.join("; "));
     }
 
-    // 链级别判定与 CertificateViewer 共用同一套逻辑（BasicConstraints → keyCertSign →
-    // 回退；自签名/发行者匹配均为完整 DN 的 DER 字节级比较；链顶无 pathlen 的 CA 按
-    // 交叉签名根处理）
-    let levels: Vec<usize> = x509s
+    // 单链构建：只使用服务器发送的证书，按颁发关系重排
+    // （服务器乱序发送时不误报链中断；不联网补全、不做多路径枚举）
+    let inputs: Vec<PathInput> = x509s
         .iter()
-        .map(|cert| determine_chain_level(cert, &x509s))
+        .map(|cert| {
+            let (ca, path_len) = ca_and_path_len(cert);
+            PathInput {
+                subject: cert.subject().as_raw(),
+                issuer: cert.issuer().as_raw(),
+                ca,
+                path_len,
+            }
+        })
         .collect();
+    let chain = build_chain(&inputs, find_trust_anchor);
 
-    // 按链级别排序：终端(0) → 中间CA(1) → 根(2)，纠正服务器发送顺序异常的情况
-    let mut order: Vec<usize> = (0..x509s.len()).collect();
-    order.sort_by_key(|&i| levels[i]);
-
-    // 链连续性：相邻证书的 issuer 与 subject 做完整 DN 的 DER 字节级比较
-    for pair in order.windows(2) {
-        let (upper, lower) = (pair[0], pair[1]);
-        if x509s[upper].issuer().as_raw() != x509s[lower].subject().as_raw() {
-            chain_errors.push(tf(
-                "证书链中断: {} 的颁发者与 {} 的主体不匹配",
-                &[
-                    &x509s[lower].subject().to_string(),
-                    &x509s[upper].issuer().to_string(),
-                ],
-            ));
+    // 节点顺序：链（终端在前）+ 未在链上的其余证书（保持解析顺序）
+    let chain_nodes: Vec<usize> = chain
+        .as_ref()
+        .map(|chain| chain.nodes.clone())
+        .unwrap_or_default();
+    let mut order: Vec<usize> = chain_nodes.clone();
+    for i in 0..x509s.len() {
+        if !chain_nodes.contains(&i) {
+            order.push(i);
         }
     }
 
-    // 构建节点
     let mut certificates = Vec::new();
     for &i in &order {
         let cert = &x509s[i];
-        let level = levels[i];
+        // 链上节点用链位置做级别；链外证书沿用上下文判定
+        let level = chain_nodes
+            .iter()
+            .position(|&n| n == i)
+            .unwrap_or_else(|| determine_chain_level(cert, &x509s));
         let self_signed = is_self_signed(cert);
         let is_leaf = level == 0;
         let is_root = level == 2;
@@ -2606,20 +2950,23 @@ fn build_certificate_chain(cert_chain_ders: &[Vec<u8>]) -> Result<CertificateCha
         });
     }
 
-    // 信任锚与完整性判定：与 CertificateViewer 一致——
-    // 链顶为自签名根、交叉签名形式的根（level 2），或 issuer 匹配客户端信任库中的
-    // 受信任根时，链视为完整；否则提示缺少上级证书
-    let root_in_chain = levels.contains(&2);
-    let top = &x509s[*order.last().unwrap()];
-    let trust_anchor_info = find_trust_anchor(top.issuer().as_raw())
-        .or_else(|| find_trust_anchor(top.subject().as_raw()));
-
-    let is_complete = x509s.iter().enumerate().all(|(i, cert)| {
-        is_self_signed(cert)
-            || issuer_in_chain(cert, &x509s)
-            || find_trust_anchor(cert.issuer().as_raw()).is_some()
-            || levels[i] == 2 // 交叉签名形式的根证书：链顶信任锚的等价形态
+    let is_complete = chain.as_ref().is_some_and(|chain| chain.complete);
+    // root_in_chain：服务器自己发送了根（或交叉签名根）形态的链顶证书。
+    // TrustedRoot 终点表示上级根不在服务器发送的集合里（由客户端信任库提供），不算发送
+    let root_in_chain = chain.as_ref().is_some_and(|chain| {
+        matches!(
+            &chain.terminal,
+            PathTerminal::SelfSignedRoot | PathTerminal::CrossSignedRoot
+        )
     });
+    let trust_anchor_info = match chain.as_ref().map(|chain| &chain.terminal) {
+        Some(PathTerminal::TrustedRoot(anchor)) => Some(anchor.clone()),
+        _ => chain.as_ref().and_then(|chain| {
+            let top = &x509s[*chain.nodes.last().expect("链节点非空")];
+            find_trust_anchor(top.issuer().as_raw())
+                .or_else(|| find_trust_anchor(top.subject().as_raw()))
+        }),
+    };
 
     let chain_validation_status = if chain_errors.is_empty()
         && is_complete
@@ -2641,13 +2988,13 @@ fn build_certificate_chain(cert_chain_ders: &[Vec<u8>]) -> Result<CertificateCha
         )),
         None => Some(tf(
             "{}（未能匹配到受信任的根 CA）",
-            &[&certificates.last().unwrap().certificate.subject],
+            &[&certificates.last().expect("证书非空").certificate.subject],
         )),
     };
 
     Ok(CertificateChain {
         certificates,
-        chain_length: cert_chain_ders.len() as u32,
+        chain_length: order.len() as u32,
         is_complete,
         root_in_chain,
         trust_anchor_info,
@@ -2655,54 +3002,6 @@ fn build_certificate_chain(cert_chain_ders: &[Vec<u8>]) -> Result<CertificateCha
         chain_validation_status,
         chain_errors,
     })
-}
-
-/// 在客户端信任库中按完整 DN（DER 字节级）查找匹配的受信任根 CA 名称。
-/// 注意：webpki 信任锚的 subject 是 Name SEQUENCE 的内容（0x31 开头的 RDN 序列），
-/// 而 x509-parser 的 as_raw() 返回带 0x30 序列头的完整 DER，比较前需剥去外层头。
-fn find_trust_anchor(name_raw: &[u8]) -> Option<String> {
-    if name_raw.is_empty() {
-        return None;
-    }
-    let contents = der_sequence_contents(name_raw)?;
-    for anchor in webpki_roots::TLS_SERVER_ROOTS {
-        if anchor.subject.as_ref() == contents {
-            // 信任锚数据缺少外层 SEQUENCE 头，补全后再解析出可读名称
-            let full_der = wrap_in_sequence(anchor.subject.as_ref());
-            return match X509Name::from_der(&full_der) {
-                Ok((_, name)) => Some(name.to_string()),
-                Err(_) => Some(t("未知受信任根 CA").to_string()),
-            };
-        }
-    }
-    None
-}
-
-/// 取 DER SEQUENCE 的内容字节（剥去 tag + length 头）
-fn der_sequence_contents(raw: &[u8]) -> Option<&[u8]> {
-    if raw.len() < 2 || raw[0] != 0x30 {
-        return None;
-    }
-    if raw[1] < 0x80 {
-        raw.get(2..)
-    } else {
-        let len_bytes = (raw[1] & 0x7F) as usize;
-        raw.get(2 + len_bytes..)
-    }
-}
-
-/// 给内容字节补上 DER SEQUENCE 头（用于解析 webpki 信任锚的 subject）
-fn wrap_in_sequence(contents: &[u8]) -> Vec<u8> {
-    let len = contents.len();
-    let mut out = if len < 0x80 {
-        vec![0x30, len as u8]
-    } else if len <= 0xFF {
-        vec![0x30, 0x81, len as u8]
-    } else {
-        vec![0x30, 0x82, (len >> 8) as u8, (len & 0xFF) as u8]
-    };
-    out.extend_from_slice(contents);
-    out
 }
 
 /// 公钥算法与位长摘要。Ed25519/Ed448 没有传统意义上的模长，只给算法名——
@@ -4468,7 +4767,8 @@ pub async fn check_ssl_info(domain: String, target_ip: Option<IpAddr>) -> Result
     };
     let cert = parse_certificate(&session.cert_der).map_err(|e| tf("证书解析失败: {}", &[&e]))?;
 
-    // Build certificate chain（与 CertificateViewer 共用链级别判定）
+    // Build certificate chain（与 CertificateViewer 共用链级别判定）；
+    // 只使用服务器发送的证书，不联网补全
     let certificate_chain = build_certificate_chain(&session.cert_chain_ders).ok();
 
     // 阶段 2（并发）：各受支持版本的套件枚举（共享并发限额）、Heartbleed、安全重协商
@@ -4484,11 +4784,12 @@ pub async fn check_ssl_info(domain: String, target_ip: Option<IpAddr>) -> Result
         }));
     // 同阶段并发在线查询 NVD（Web 服务披露版本的 CVE 匹配）；网络异常时其
     // 内部回退内置快照，不影响检测结果与耗时（阶段 2 本就长于 NVD 查询）
-    let (enumerations, heartbleed, renegotiation, service_findings) = tokio::join!(
+    let (enumerations, heartbleed, renegotiation, service_findings, client_compatibility) = tokio::join!(
         enumerations,
         probe_heartbleed(&target, 443, &supported_versions),
         probe_secure_renegotiation(&target, 443, &supported_versions),
         service_cve_findings_online(server_info.as_deref()),
+        probe_client_compatibility(&target, 443, limiter.clone()),
     );
     let scan = assemble_protocol_support(&version_support, enumerations, &features);
     let ProtocolScan {
@@ -4584,6 +4885,7 @@ pub async fn check_ssl_info(domain: String, target_ip: Option<IpAddr>) -> Result
         ocsp_stapling: session.ocsp_stapled,
         security_checks: Some(build_security_checks(&evidence)),
         hosts_binding: Some(hosts_binding),
+        client_compatibility: Some(client_compatibility),
     })
 }
 
@@ -7134,6 +7436,49 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn smoke_client_compatibility_real_domain() {
+        // 实网验证：各客户端画像的握手结论要与服务器的协议/套件支持一致
+        let domain = std::env::var("SSL_CHECK_DOMAIN").unwrap_or_else(|_| "github.com".to_string());
+        let info = match check_ssl_info(domain.clone(), None).await {
+            Ok(info) => info,
+            Err(e) => {
+                eprintln!("=== {domain}: 检测失败: {e}");
+                return;
+            }
+        };
+        let clients = info.client_compatibility.expect("应返回客户端兼容性矩阵");
+        assert_eq!(clients.len(), CLIENT_PROFILES.len());
+        let supported_versions = info.ssl_versions.unwrap_or_default();
+        for client in &clients {
+            eprintln!(
+                "=== {}: {} {}",
+                client.client,
+                if client.supported {
+                    "支持"
+                } else {
+                    "不支持"
+                },
+                client.reason
+            );
+            if client.supported {
+                let protocol = client.protocol.as_ref().expect("支持时应带协议版本");
+                assert!(
+                    supported_versions.contains(protocol),
+                    "{} 协商的 {protocol} 应在服务器支持列表中",
+                    client.client
+                );
+            }
+        }
+        // 现代浏览器至少 TLS 1.2 应能连上（除非服务器配置异常极端）
+        let modern = clients
+            .iter()
+            .find(|c| c.client.contains("现代浏览器"))
+            .expect("应包含现代浏览器画像");
+        assert!(modern.supported, "现代浏览器握手失败：{}", modern.reason);
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn smoke_check_real_domain() {
         let target = std::env::var("SSL_CHECK_DOMAIN").unwrap_or_else(|_| "github.com".to_string());
         let started = std::time::Instant::now();
@@ -7317,14 +7662,17 @@ mod tests {
         build_certificate_chain(&ders).expect("链构建失败")
     }
 
-    // 以下证书由 OpenSSL 生成：root（自签名 CA）→ inter（pathlen:0）→ leaf；
-    // cross_g2 由 root 交叉签发的另一根形态证书（无 pathlen）→ inter_g2（pathlen:0）
+    // 以下证书由 OpenSSL 生成（见 tests/fixtures/ssl_chain/README.md）：
+    // root（自签名 CA）→ inter（pathlen:0）→ leaf；
+    // cross_g2（subject 同 root_g2，由 root 交叉签发，无 pathlen）→ inter_g2（pathlen:0）→ leaf_g2；
+    // root_g2（自签名根，与 cross_g2 同 subject DN）构成多路径场景
     const ROOT_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/root.pem");
     const INTER_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/inter.pem");
     const LEAF_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/leaf.pem");
     const CROSS_G2_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/cross_g2.pem");
     const INTER_G2_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/inter_g2.pem");
     const LEAF_G2_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/leaf_g2.pem");
+    const ROOT_G2_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/root_g2.pem");
 
     #[test]
     fn test_complete_chain_levels_and_roles() {
@@ -7382,13 +7730,129 @@ mod tests {
         assert_eq!(levels, vec![0, 1, 2]);
         assert_eq!(chain.certificates[2].trust_status, "root-ca");
         assert!(chain.is_complete, "链顶交叉签名形式的根应视为链完整");
-        // 真正的旧根（issuer）不在链内，仍可通过信任锚补全语义表达
-        assert!(chain.chain_errors.is_empty(), "不应有链中断错误");
+        assert!(chain.chain_errors.is_empty(), "不应有链错误");
+    }
+
+    #[test]
+    fn test_dual_root_uses_single_chain() {
+        // 五证书集合：leaf_g2 → inter_g2 → { cross_g2 → root, root_g2 }
+        // 单链构建只走自签名根 root_g2 的分支，其余证书缀后，不产生路径分支
+        let chain = chain_from_pems(&[
+            LEAF_G2_PEM,
+            INTER_G2_PEM,
+            CROSS_G2_PEM,
+            ROOT_G2_PEM,
+            ROOT_PEM,
+        ]);
+
+        assert!(chain.is_complete);
+        assert_eq!(chain.certificates.len(), 5);
+        // 链：叶子 → 中间 → 自签名根，其余（cross_g2、root）缀后
+        assert_eq!(chain.certificates[0].chain_level, 0);
+        assert_eq!(chain.certificates[2].chain_level, 2);
+        assert_eq!(chain.certificates[2].trust_status, "self-signed");
+    }
+
+    #[test]
+    fn test_out_of_order_multi_intermediate_no_false_break() {
+        // 服务器乱序发送 [终端, 根, 中间]：应按颁发关系重建且不误报链中断
+        let chain = chain_from_pems(&[LEAF_PEM, ROOT_PEM, INTER_PEM]);
+        assert!(chain.chain_errors.is_empty(), "{:?}", chain.chain_errors);
+        assert!(chain.is_complete);
+        assert_eq!(chain.certificates[0].chain_level, 0);
+        assert_eq!(chain.certificates[1].chain_level, 1);
+        assert_eq!(chain.certificates[2].chain_level, 2);
+    }
+
+    #[test]
+    fn test_duplicate_certs_are_deduplicated() {
+        // 服务器重复发送同一证书不应产生路径噪音
+        let chain = chain_from_pems(&[LEAF_PEM, INTER_PEM, ROOT_PEM, INTER_PEM, LEAF_PEM]);
+        assert_eq!(chain.certificates.len(), 3);
+        assert_eq!(chain.chain_length, 3);
+    }
+
+    // ===== 模拟客户端兼容性 =====
+
+    #[test]
+    fn test_client_attempts_ordered_newest_first_and_filtered() {
+        // Windows XP / IE8：只支持 TLS 1.0，套件均为 RSA/DHE 老套件
+        let xp = CLIENT_PROFILES
+            .iter()
+            .find(|profile| profile.name.contains("Windows XP"))
+            .expect("应存在 Windows XP 画像");
+        let attempts = client_attempts(xp);
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].version, "TLS 1.0");
+        assert!(attempts[0].codes.contains(&0x002F)); // AES128-SHA
+        assert!(!attempts[0].codes.contains(&0xC02F)); // 无 ECDHE-GCM
+
+        // 现代浏览器：TLS 1.3 在前、TLS 1.2 在后，TLS 1.3 尝试只带 1.3 套件
+        let modern = CLIENT_PROFILES
+            .iter()
+            .find(|profile| profile.versions.contains(&"TLS 1.3"))
+            .expect("应存在 TLS 1.3 画像");
+        let attempts = client_attempts(modern);
+        assert_eq!(attempts[0].version, "TLS 1.3");
+        assert_eq!(attempts[1].version, "TLS 1.2");
+        assert!(attempts[0]
+            .codes
+            .iter()
+            .all(|code| (0x1301..=0x1305).contains(code)));
+    }
+
+    #[test]
+    fn test_client_compatibility_supported_and_rejected() {
+        let xp = CLIENT_PROFILES
+            .iter()
+            .find(|profile| profile.name.contains("Windows XP"))
+            .expect("应存在 Windows XP 画像");
+        let attempts = client_attempts(xp);
+
+        let supported = client_compatibility_from(
+            xp,
+            Some((
+                "TLS 1.0".to_string(),
+                "TLS_RSA_WITH_AES_128_CBC_SHA".to_string(),
+            )),
+            &attempts,
+        );
+        assert!(supported.supported);
+        assert_eq!(supported.protocol.as_deref(), Some("TLS 1.0"));
+        assert_eq!(
+            supported.cipher.as_deref(),
+            Some("TLS_RSA_WITH_AES_128_CBC_SHA")
+        );
+
+        let rejected = client_compatibility_from(xp, None, &attempts);
+        assert!(!rejected.supported);
+        assert!(rejected.reason.contains("握手失败"));
+        assert!(rejected.protocol.is_none() && rejected.cipher.is_none());
+    }
+
+    #[test]
+    fn test_all_client_profile_suites_exist_in_candidate_table() {
+        // 画像中的套件名必须都能在候选表找到，否则对应握手尝试会被静默跳过
+        for profile in CLIENT_PROFILES {
+            for suite in profile.suites {
+                assert!(
+                    CANDIDATE_SUITES.iter().any(|(_, name, _)| name == suite),
+                    "{} 的套件 {} 不在候选表中",
+                    profile.name,
+                    suite
+                );
+            }
+            assert!(
+                !client_attempts(profile).is_empty(),
+                "{} 没有任何可探测组合",
+                profile.name
+            );
+        }
     }
 
     #[test]
     fn test_expired_chain_certificates_surface_in_findings() {
-        // 夹具证书签发于 2026-11，有效期很短：用真实链验证时效缺陷能进入发现项
+        // 用真实链验证证书缺陷能进入发现项
         let chain = chain_from_pems(&[LEAF_PEM, INTER_PEM, ROOT_PEM]);
         let leaf = &chain.certificates[0].certificate;
         let ca_certs: Vec<SslCertificate> = chain.certificates[1..]

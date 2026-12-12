@@ -207,4 +207,9 @@ pub const EN_PAGES_CERT: &[(&str, &str)] = &[
     ("可用于核对私钥与 CSR 是否匹配", "Useful for checking whether the private key matches the CSR"),
     ("PEM 文件", "PEM Files"),
     ("下载 .pem", "Download .pem"),
+    // ---- PFX 密码检测（certificate_viewer.rs）----
+    ("PFX文件密码（必填）", "PFX File Password (Required)"),
+    ("该PFX文件受密码保护，请输入密码后重新解析",
+        "This PFX file is password-protected; enter the password and parse again",
+    ),
 ];

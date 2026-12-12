@@ -73,14 +73,19 @@ fn common_name(map: &HashMap<String, String>, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// RFC3339 → 日期部分（YYYY-MM-DD），失败时原样返回
-fn short_date(date: &str) -> String {
+/// RFC3339（证书时间为 UTC）→ 「YYYY-MM-DD HH:MM:SS UTC」，格式不符时原样返回
+fn format_datetime(date: &str) -> String {
     let trimmed = date.trim();
-    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' {
-        trimmed[..10].to_string()
-    } else {
-        trimmed.to_string()
+    let b = trimmed.as_bytes();
+    // 形如 2025-01-01T08:30:00Z / 2025-01-01T08:30:00.123Z
+    if trimmed.len() >= 19 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' {
+        let mut out = trimmed[..10].to_string();
+        out.push(' ');
+        out.push_str(&trimmed[11..19]);
+        out.push_str(" UTC");
+        return out;
     }
+    trimmed.to_string()
 }
 
 /// 有效期状态：负→红「已过期 N 天」、<30→黄「还有 N 天到期」、否则绿「有效」
@@ -186,6 +191,8 @@ pub struct CertificateViewer {
     base64_decode: bool,
     // PFX 密码（密码框，Enter 触发解析）
     pfx_password: Entity<InputState>,
+    /// 解析时检测到 PFX 受密码保护（尚未输入正确密码）→ 展开密码输入框
+    password_required: bool,
     // 解析状态
     loading: bool,
     error: Option<String>,
@@ -245,6 +252,7 @@ impl CertificateViewer {
             pem_input,
             base64_decode: false,
             pfx_password,
+            password_required: false,
             loading: false,
             error: None,
             chain: None,
@@ -277,6 +285,7 @@ impl CertificateViewer {
         self.file_name = None;
         self.file_data = None;
         self.file_is_pfx = false;
+        self.password_required = false;
         self.pfx_password.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
@@ -351,6 +360,7 @@ impl CertificateViewer {
                 self.file_is_pfx = Self::detect_pfx(&name, &data);
                 self.file_name = Some(name);
                 self.file_data = Some(data);
+                self.password_required = false;
                 self.reset_result();
             }
             Ok(None) => {}
@@ -373,6 +383,18 @@ impl CertificateViewer {
         !head.contains("-----BEGIN CERTIFICATE-----")
     }
 
+    /// 二进制内容是否形如 PKCS12 PFX 的 DER：ASN.1 SEQUENCE（0x30）+ 长度长格式（0x8x）
+    fn looks_like_pfx_der(bytes: &[u8]) -> bool {
+        if bytes.len() < 16 {
+            return false;
+        }
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+        if head.contains("-----BEGIN") {
+            return false;
+        }
+        bytes[0] == 0x30 && bytes[1] & 0x80 != 0
+    }
+
     // -----------------------------------------------------------------------
     // 解析
     // -----------------------------------------------------------------------
@@ -389,10 +411,12 @@ impl CertificateViewer {
             Pem(String),
         }
 
+        let password = self.pfx_password.read(cx).unmask_value().to_string();
+        let opt_password = (!password.is_empty()).then_some(password);
+
         let source = if let Some(data) = self.file_data.clone() {
             if self.file_is_pfx {
-                let password = self.pfx_password.read(cx).unmask_value().to_string();
-                Source::Pfx(data, (!password.is_empty()).then_some(password))
+                Source::Pfx(data, opt_password)
             } else {
                 Source::Pem(String::from_utf8_lossy(&data).into_owned())
             }
@@ -409,7 +433,15 @@ impl CertificateViewer {
             }
             if self.base64_decode {
                 match base64_decode(&text) {
-                    Ok(bytes) => Source::Pem(String::from_utf8_lossy(&bytes).into_owned()),
+                    Ok(bytes) => {
+                        // 解码后为二进制 DER（PKCS12 PFX 以 SEQUENCE 长长度开头且无 PEM 标记）
+                        // → 走 PFX 解析（可能需要密码）
+                        if Self::looks_like_pfx_der(&bytes) {
+                            Source::Pfx(bytes, opt_password)
+                        } else {
+                            Source::Pem(String::from_utf8_lossy(&bytes).into_owned())
+                        }
+                    }
                     Err(e) => {
                         self.error = Some(e);
                         cx.notify();
@@ -446,9 +478,16 @@ impl CertificateViewer {
             Ok(chain) => {
                 self.chain = Some(chain);
                 self.selected_tab = 0;
+                self.password_required = false;
                 self.result_view = true; // 解析成功自动进入"全屏"结果区
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => {
+                // 空密码解析失败 → 判定为受密码保护，展开密码输入框引导补填
+                if e.contains("受密码保护") {
+                    self.password_required = true;
+                }
+                self.error = Some(e);
+            }
         }
         cx.notify();
     }
@@ -479,11 +518,10 @@ impl CertificateViewer {
         let mut card = ui::card(cx).child(mode_bar);
 
         if self.input_mode == InputMode::File {
-            card = card
-                .child(self.render_file_mode(cx))
-                .when(self.file_is_pfx && self.file_data.is_some(), |c| {
-                    c.child(self.render_pfx_password(cx))
-                });
+            card = card.child(self.render_file_mode(cx)).when(
+                (self.file_is_pfx && self.file_data.is_some()) || self.password_required,
+                |c| c.child(self.render_pfx_password(cx)),
+            );
         } else {
             card = card
                 .child(ui::field(
@@ -491,7 +529,10 @@ impl CertificateViewer {
                     ui::edit_area(&self.pem_input, 200.),
                     cx,
                 ))
-                .child(self.render_base64_option(cx));
+                .child(self.render_base64_option(cx))
+                .when(self.password_required, |c| {
+                    c.child(self.render_pfx_password(cx))
+                });
         }
 
         let can_parse = self.can_parse(cx);
@@ -576,7 +617,11 @@ impl CertificateViewer {
 
     fn render_pfx_password(&self, cx: &Context<Self>) -> gpui::Div {
         ui::field(
-            t("PFX文件密码（可选）"),
+            if self.password_required {
+                t("PFX文件密码（必填）")
+            } else {
+                t("PFX文件密码（可选）")
+            },
             div()
                 .flex()
                 .flex_col()
@@ -658,8 +703,8 @@ impl CertificateViewer {
             .child(header)
             .child(self.render_chain_status(chain, cx));
 
-        if let Some(order_check) = &chain.order_check {
-            page = page.child(self.render_order_check(order_check, cx));
+        if let Some(check) = &chain.order_check {
+            page = page.child(self.render_order_check(check, cx));
         }
 
         page = page
@@ -830,7 +875,7 @@ impl CertificateViewer {
         }
     }
 
-    /// 概览页：颁发关系图（含缺失证书红卡 + 箭头 + 图例）+ 链级信息（下载建议/缺失CA信息）
+    /// 概览页：颁发关系图（单链，含缺失证书红卡 + 箭头 + 图例）+ 链级信息
     fn render_overview(&self, chain: &CertificateChainInfo, cx: &Context<Self>) -> gpui::Div {
         let mut card = ui::card(cx)
             .child(ui::card_header(t("证书颁发关系图"), cx))
@@ -864,63 +909,111 @@ impl CertificateViewer {
         card
     }
 
-    /// 颁发关系图：证书 + 缺失证书按链级别从高到低合并，节点间「颁发给 ↓」
+    /// 颁发关系图：沿顺序检测给出的规范顺序（终端 → 根）渲染纵向图，
+    /// 节点从根到终端（根在上）；链不完整时末端接缺失证书红卡
     fn render_chain_graph(&self, chain: &CertificateChainInfo, cx: &Context<Self>) -> gpui::Div {
-        // 合并节点并按链级别降序（稳定排序保持核心输出的根在前顺序）
-        #[allow(clippy::large_enum_variant)]
-        enum ChainNode {
-            Cert(CertificateInfo),
-            Missing(MissingCertificateInfo),
-        }
+        let theme = cx.theme().clone();
 
-        let level_of = |node: &ChainNode| match node {
-            ChainNode::Cert(cert) => cert.chain_level,
-            ChainNode::Missing(missing) => missing.chain_level,
+        // 规范顺序（终端 → 根）；无顺序检测结果时按输出证书顺序兜底
+        let entries: Vec<ChainOrderEntry> = match &chain.order_check {
+            Some(check) => check.expected_order.clone(),
+            None => chain
+                .certificates
+                .iter()
+                .map(|cert| ChainOrderEntry {
+                    role: t(cert_role_name(cert.chain_level)).to_string(),
+                    subject_cn: cert
+                        .subject
+                        .get("通用名称 (CN)")
+                        .or_else(|| cert.subject.get("组织名称 (O)"))
+                        .cloned()
+                        .unwrap_or_default(),
+                    serial_number: cert.serial_number.clone(),
+                })
+                .collect(),
         };
 
-        let mut nodes: Vec<ChainNode> = chain
-            .certificates
-            .iter()
-            .cloned()
-            .map(ChainNode::Cert)
-            .chain(
-                chain
-                    .missing_certificates
-                    .iter()
-                    .cloned()
-                    .map(ChainNode::Missing),
-            )
-            .collect();
-        nodes.sort_by_key(|a| std::cmp::Reverse(level_of(a)));
+        let complete = chain.is_full_chain;
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_0()
+            .w_full()
+            .max_w(px(680.))
+            .child(div().flex().items_center().gap_2().pb_2().child(ui::badge(
+                if complete {
+                    t("完整")
+                } else {
+                    t("不完整")
+                },
+                if complete {
+                    theme.colors.success
+                } else {
+                    theme.colors.danger
+                },
+            )));
 
-        let mut graph = div().flex().flex_col().items_center().w_full();
-
-        let total = nodes.len();
-        for (index, node) in nodes.iter().enumerate() {
-            match node {
-                ChainNode::Cert(cert) => graph = graph.child(self.render_cert_node(cert, cx)),
-                ChainNode::Missing(missing) => {
-                    graph = graph.child(self.render_missing_node(missing, cx))
-                }
+        let rev: Vec<&ChainOrderEntry> = entries.iter().rev().collect();
+        let total = rev.len();
+        for (i, entry) in rev.iter().enumerate() {
+            if let Some(cert) = self.cert_by_serial(chain, &entry.serial_number) {
+                col = col.child(self.render_cert_node(cert, cx));
             }
-
-            // 节点间箭头：下一节点缺失时用红色「应该颁发给 ↓」
-            if index + 1 < total {
-                let (arrow, color) = match &nodes[index + 1] {
-                    ChainNode::Missing(_) => (t("应该颁发给 ↓"), cx.theme().colors.danger),
-                    ChainNode::Cert(_) => (t("颁发给 ↓"), cx.theme().colors.muted_foreground),
-                };
-                graph = graph.child(
+            if i + 1 < total {
+                col = col.child(
                     div()
                         .py_2()
                         .text_size(px(12.))
-                        .text_color(color)
-                        .child(arrow),
+                        .text_color(theme.colors.muted_foreground)
+                        .child(t("颁发给 ↓")),
                 );
+            } else if !complete {
+                col = col.child(
+                    div()
+                        .py_2()
+                        .text_size(px(12.))
+                        .text_color(theme.colors.danger)
+                        .child(t("应该颁发给 ↓")),
+                );
+                if let Some(missing) = self.missing_for_chain(chain, &rev) {
+                    col = col.child(self.render_missing_node(missing, cx));
+                }
             }
         }
+        col
+    }
 
-        graph
+    /// 序列号 → 证书信息
+    fn cert_by_serial<'a>(
+        &self,
+        chain: &'a CertificateChainInfo,
+        serial: &str,
+    ) -> Option<&'a CertificateInfo> {
+        chain
+            .certificates
+            .iter()
+            .find(|cert| cert.serial_number == serial)
+    }
+
+    /// 不完整链对应的缺失证书信息（按链末端证书的缺失 issuer 匹配）
+    fn missing_for_chain<'a>(
+        &self,
+        chain: &'a CertificateChainInfo,
+        entries: &[&ChainOrderEntry],
+    ) -> Option<&'a MissingCertificateInfo> {
+        let last = entries.last()?;
+        let cert = self.cert_by_serial(chain, &last.serial_number)?;
+        let missing_cn = cert
+            .issuer
+            .get("通用名称 (CN)")
+            .filter(|v| !v.is_empty())
+            .or_else(|| cert.issuer.get("组织名称 (O)"))
+            .filter(|v| !v.is_empty())?;
+        chain
+            .missing_certificates
+            .iter()
+            .find(|m| m.subject_name == *missing_cn)
     }
 
     fn level_color(chain_level: usize, cx: &Context<Self>) -> Hsla {
@@ -1022,7 +1115,7 @@ impl CertificateViewer {
                                         div()
                                             .text_size(px(12.))
                                             .text_color(theme.colors.foreground)
-                                            .child(short_date(&cert.validity.not_before)),
+                                            .child(format_datetime(&cert.validity.not_before)),
                                     ),
                             )
                             .child(
@@ -1039,7 +1132,7 @@ impl CertificateViewer {
                                         div()
                                             .text_size(px(12.))
                                             .text_color(theme.colors.foreground)
-                                            .child(short_date(&cert.validity.not_after)),
+                                            .child(format_datetime(&cert.validity.not_after)),
                                     ),
                             ),
                     )
@@ -1162,8 +1255,12 @@ impl CertificateViewer {
 
         // 有效期信息
         let validity_rows = vec![
-            ui::info_row(t("开始时间"), cert.validity.not_before.clone(), cx),
-            ui::info_row(t("结束时间"), cert.validity.not_after.clone(), cx),
+            ui::info_row(
+                t("开始时间"),
+                format_datetime(&cert.validity.not_before),
+                cx,
+            ),
+            ui::info_row(t("结束时间"), format_datetime(&cert.validity.not_after), cx),
             // 状态行需要着色，info_row 不支持自定义颜色，这里手写同结构行
             div()
                 .flex()

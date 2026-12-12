@@ -1,4 +1,6 @@
-use crate::tools::cert_chain_utils::determine_chain_level;
+use crate::tools::cert_chain_utils::{
+    build_chain, ca_and_path_len, determine_chain_level, Chain, PathInput, PathTerminal,
+};
 use ::time::OffsetDateTime;
 use base64::{engine::general_purpose, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,18 @@ pub struct CertificateInfo {
     pub brand: Option<String>,
     pub sha1_fingerprint: Option<String>,
     pub sha256_fingerprint: Option<String>,
+    // ---- 多路径构建所需的原生字段（不参与序列化展示）----
+    /// 完整 Name DER（带 0x30 头），路径构建做字节级 DN 比较
+    #[serde(default, skip_serializing)]
+    pub subject_raw: Vec<u8>,
+    #[serde(default, skip_serializing)]
+    pub issuer_raw: Vec<u8>,
+    /// BasicConstraints / keyCertSign 判定的 CA 标记
+    #[serde(default, skip_serializing)]
+    pub is_ca: bool,
+    /// BasicConstraints 的 pathlen 约束
+    #[serde(default, skip_serializing)]
+    pub path_len: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -34,7 +48,23 @@ pub struct CertificateChainInfo {
     pub chain_status: String,
     pub ca_download_urls: Vec<String>,
     pub missing_ca_info: Option<String>,
+    /// 单链顺序检测结果（终端 → 根）
     pub order_check: Option<ChainOrderCheck>,
+}
+
+/// 用户输入的证书段落顺序检测结果。
+/// 部署规范顺序为：终端证书 → 中间CA → 根CA（如 Nginx/Apache 的 fullchain 文件）
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ChainOrderCheck {
+    pub is_correct: bool,
+    /// 按用户输入顺序排列
+    pub actual_order: Vec<ChainOrderEntry>,
+    /// 部署规范顺序（终端 → 根，链外证书按输入顺序附后）
+    pub expected_order: Vec<ChainOrderEntry>,
+    /// 中文提示信息
+    pub message: String,
+    /// 顺序错误时提供按规范序重排后的完整 PEM 内容
+    pub corrected_pem: Option<String>,
 }
 
 /// 证书链顺序检测中的单个证书条目
@@ -45,21 +75,6 @@ pub struct ChainOrderEntry {
     /// 主题 CN（缺省时为空），用于区分同角色的多张证书
     pub subject_cn: String,
     pub serial_number: String,
-}
-
-/// 用户输入的证书段落顺序检测结果。
-/// 部署规范顺序为：终端证书 → 中间CA → 根CA（如 Nginx/Apache 的 fullchain 文件）
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ChainOrderCheck {
-    pub is_correct: bool,
-    /// 按用户输入顺序排列
-    pub actual_order: Vec<ChainOrderEntry>,
-    /// 部署规范顺序
-    pub expected_order: Vec<ChainOrderEntry>,
-    /// 中文提示信息
-    pub message: String,
-    /// 顺序错误时提供按规范序重排后的完整 PEM 内容
-    pub corrected_pem: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -116,24 +131,6 @@ fn is_duplicate_certificate(cert1: &CertificateInfo, cert2: &CertificateInfo) ->
     false
 }
 
-/// 去除重复的证书
-fn deduplicate_certificates(certificates: &[CertificateInfo]) -> Vec<CertificateInfo> {
-    let mut deduped = Vec::new();
-
-    for cert in certificates {
-        // 检查是否已经存在相同的证书
-        let is_duplicate = deduped
-            .iter()
-            .any(|existing| is_duplicate_certificate(existing, cert));
-
-        if !is_duplicate {
-            deduped.push(cert.clone());
-        }
-    }
-
-    deduped
-}
-
 pub fn parse_pfx_certificate(
     pfx_data: Vec<u8>,
     password: Option<String>,
@@ -149,9 +146,15 @@ pub fn parse_pfx_certificate(
     // 解析PFX文件
     let pkcs12 = Pkcs12::from_der(&pfx_data).map_err(|e| format!("无效的PFX文件格式: {}", e))?;
 
-    let parsed = pkcs12
-        .parse2(password_str)
-        .map_err(|e| format!("PFX文件解析失败: {}。可能原因：密码错误或PFX文件损坏", e))?;
+    let parsed = pkcs12.parse2(password_str).map_err(|e| {
+        if password.is_none() {
+            // PKCS12 的 MAC 口令与加密口令一致：空密码解析失败基本可断定文件受密码保护
+            // （无密码的 PFX 用空口令即可通过 MAC 校验）
+            "该PFX文件受密码保护，请输入密码后重新解析".to_string()
+        } else {
+            format!("PFX文件解析失败: {}。可能原因：密码错误或PFX文件损坏", e)
+        }
+    })?;
 
     let mut cert_ders = Vec::new();
 
@@ -340,6 +343,11 @@ fn parse_certificate(
     // 确定证书链级别（需要完整的证书集合作为上下文）
     let chain_level = determine_chain_level(cert, all_certs);
 
+    // 多路径构建所需的原生 DN / CA 标记
+    let (is_ca, path_len) = ca_and_path_len(cert);
+    let subject_raw = cert.subject().as_raw().to_vec();
+    let issuer_raw = cert.issuer().as_raw().to_vec();
+
     // 计算指纹
     let sha1_fingerprint = Some(calculate_sha1_fingerprint(cert)?);
     let sha256_fingerprint = Some(calculate_sha256_fingerprint(cert)?);
@@ -362,6 +370,10 @@ fn parse_certificate(
         brand,
         sha1_fingerprint,
         sha256_fingerprint,
+        subject_raw,
+        issuer_raw,
+        is_ca,
+        path_len,
     })
 }
 
@@ -697,116 +709,87 @@ fn determine_certificate_brand(cert: &X509Certificate) -> Option<String> {
     Some(brand.to_string())
 }
 
-fn analyze_certificate_chain(cert_infos: &[CertificateInfo]) -> CertificateChainInfo {
-    let mut is_full_chain = false;
-    let mut ca_download_urls = Vec::new();
-    let mut missing_ca_info = None;
-    let chain_status;
+/// 输入证书集合（保持输入顺序）分析：构建单链 + 顺序检测 + 链完整性判定。
+/// ders_in_input_order 与 cert_infos 同序，用于生成顺序修正 PEM
+fn analyze_certificate_chain(
+    cert_infos: &[CertificateInfo],
+    ders_in_input_order: &[Vec<u8>],
+) -> CertificateChainInfo {
+    // 单链构建（证书查看器离线使用：只使用文件内的证书，不做信任库匹配）
+    let inputs: Vec<PathInput> = cert_infos
+        .iter()
+        .map(|cert| PathInput {
+            subject: &cert.subject_raw,
+            issuer: &cert.issuer_raw,
+            ca: cert.is_ca,
+            path_len: cert.path_len,
+        })
+        .collect();
+    let chain = build_chain(&inputs, |_| None);
 
-    // 改进的证书链排序逻辑
-    let certificates = build_certificate_chain(cert_infos);
+    // 序列号 → DER（输入顺序全集，供修正 PEM 重排取材）
+    let der_by_serial: HashMap<&str, &Vec<u8>> = cert_infos
+        .iter()
+        .zip(ders_in_input_order.iter())
+        .map(|(cert, der)| (cert.serial_number.as_str(), der))
+        .collect();
 
-    // 检测用户输入的段落顺序（cert_infos 保存着重排前的输入顺序）
-    let order_check = check_input_cert_order(cert_infos, &certificates);
+    // 部署规范②：输入中所有终端证书应排在所有 CA 证书之前
+    let first_ca = cert_infos.iter().position(|cert| cert.is_ca);
+    let leaf_before_ca = match first_ca {
+        Some(first) => cert_infos[first..].iter().all(|cert| cert.is_ca),
+        None => true,
+    };
 
-    // 识别缺失的CA证书
-    let missing_certificates = identify_missing_certificates(&certificates);
+    // 顺序检测（单链）
+    let order_check = chain
+        .as_ref()
+        .map(|chain| build_order_check(chain, cert_infos, &der_by_serial, leaf_before_ca));
 
-    if certificates.len() == 1 {
-        // 只有一个证书，检查是否为根证书
-        let cert = &certificates[0];
-        if cert.chain_level == 2 {
-            is_full_chain = true;
-            if is_cert_self_signed(cert) {
-                chain_status = "完整证书链：自签名根证书".to_string();
-            } else {
-                // 交叉签名形式的根证书（如 DigiCert Global Root G2 的交叉签名版本）
-                chain_status = "根证书：交叉签名形式的根CA证书".to_string();
-            }
-        } else {
-            // 单个终端证书或中间CA证书是不完整的
-            chain_status = "不完整证书链：缺少上级CA证书".to_string();
-            missing_ca_info = Some("此证书需要上级CA证书才能形成完整链路".to_string());
-            ca_download_urls = suggest_ca_download_urls(cert);
-        }
-    } else {
-        // 多个证书，分析链路完整性
-        let has_root_ca = certificates.iter().any(|cert| cert.chain_level == 2);
-        let has_intermediate_ca = certificates.iter().any(|cert| cert.chain_level == 1);
-        let has_end_entity = certificates.iter().any(|cert| cert.chain_level == 0);
-
-        // 更严格的证书链完整性检查
-        if has_end_entity {
-            // 有终端证书的情况
-            if has_root_ca {
-                // 有终端证书和根证书
-                if has_intermediate_ca {
-                    // 终端 + 中间 + 根 = 完整链
-                    is_full_chain = true;
-                    chain_status = "完整证书链：包含终端证书、中间CA和根证书".to_string();
-                } else {
-                    // 终端 + 根，但可能缺少中间CA
-                    // 需要检查终端证书的颁发者是否直接是根证书
-                    let end_cert = certificates
-                        .iter()
-                        .find(|cert| cert.chain_level == 0)
-                        .unwrap();
-                    let root_cert = certificates
-                        .iter()
-                        .find(|cert| cert.chain_level == 2)
-                        .unwrap();
-
-                    if certificates_match_issuer_subject(&root_cert.subject, &end_cert.issuer) {
-                        is_full_chain = true;
-                        chain_status = "完整证书链：终端证书由根CA直接颁发".to_string();
-                    } else {
-                        chain_status = "不完整证书链：缺少中间CA证书".to_string();
-                        missing_ca_info = Some("终端证书和根证书之间缺少中间CA证书".to_string());
-                        ca_download_urls = suggest_ca_download_urls(&certificates[0]);
-                    }
-                }
-            } else if has_intermediate_ca {
-                // 有终端证书和中间CA，但缺少根证书
-                chain_status = "不完整证书链：缺少根CA证书".to_string();
-                missing_ca_info = Some("证书链缺少根CA证书，但包含必要的中间CA".to_string());
-                ca_download_urls = suggest_ca_download_urls(&certificates[0]);
-            } else {
-                // 只有终端证书，缺少所有CA
-                chain_status = "不完整证书链：缺少所有CA证书".to_string();
-                missing_ca_info = Some("此证书需要完整的CA证书链才能正常使用".to_string());
-                ca_download_urls = suggest_ca_download_urls(&certificates[0]);
-            }
-        } else if has_intermediate_ca && has_root_ca {
-            // 只有CA证书，没有终端证书
-            is_full_chain = true;
-            chain_status = "CA证书链：包含中间CA和根证书".to_string();
-        } else if has_root_ca {
-            // 只有根证书
-            is_full_chain = true;
-            chain_status = "根证书：自签名根CA证书".to_string();
-        } else if has_intermediate_ca {
-            // 只有中间CA，缺少根证书
-            chain_status = "不完整CA链：缺少根CA证书".to_string();
-            missing_ca_info = Some("中间CA证书需要对应的根CA证书".to_string());
-            ca_download_urls = suggest_ca_download_urls(&certificates[0]);
-        } else {
-            chain_status = "证书链结构异常".to_string();
+    // 输出证书顺序：链（终端在前）+ 链外的其余证书（保持输入顺序）
+    let chain_nodes: Vec<usize> = chain
+        .as_ref()
+        .map(|chain| chain.nodes.clone())
+        .unwrap_or_default();
+    let mut certificates: Vec<CertificateInfo> =
+        chain_nodes.iter().map(|&i| cert_infos[i].clone()).collect();
+    for (i, cert) in cert_infos.iter().enumerate() {
+        if !chain_nodes.contains(&i) {
+            certificates.push(cert.clone());
         }
     }
 
-    // 链顶根证书非自签名（交叉签名形式）时补充说明，
-    // 例如使用 DigiCert Global Root G2 交叉签名证书 terminated 的完整链
-    let chain_status = if is_full_chain
-        && certificates
-            .iter()
-            .any(|cert| cert.chain_level == 2 && !is_cert_self_signed(cert))
-    {
-        format!(
-            "{}（链顶根证书为交叉签名证书，其上级根未包含在文件中，通常不影响证书验证）",
-            chain_status
-        )
-    } else {
-        chain_status
+    // 链完整性判定与缺失证书信息
+    let mut missing_certificates: Vec<MissingCertificateInfo> = Vec::new();
+    let mut missing_ca_info = None;
+    let mut ca_download_urls = Vec::new();
+    if let Some(chain) = chain.as_ref().filter(|chain| !chain.complete) {
+        let last = &cert_infos[*chain.nodes.last().expect("链节点非空")];
+        let missing_name = display_name(&last.issuer).unwrap_or_else(|| "未知CA".to_string());
+        let leaf_end = !last.is_ca;
+        missing_certificates.push(MissingCertificateInfo {
+            subject_name: missing_name.clone(),
+            issuer_name: "未知".to_string(),
+            certificate_type: if leaf_end {
+                "中间CA或根CA".to_string()
+            } else {
+                "根CA或上级中间CA".to_string()
+            },
+            chain_level: if leaf_end { 1 } else { last.chain_level + 1 },
+            description: if leaf_end {
+                format!("缺少颁发终端证书的CA: {}", missing_name)
+            } else {
+                format!("缺少颁发证书的CA: {}", missing_name)
+            },
+        });
+        missing_ca_info = Some(format!("证书链不完整：缺少上级CA证书（{}）", missing_name));
+        ca_download_urls = suggest_ca_download_urls(last);
+    }
+
+    let is_full_chain = chain.as_ref().is_some_and(|chain| chain.complete);
+    let chain_status = match chain.as_ref() {
+        Some(chain) => single_path_status(chain, cert_infos),
+        None => "未识别到证书链".to_string(),
     };
 
     CertificateChainInfo {
@@ -820,286 +803,129 @@ fn analyze_certificate_chain(cert_infos: &[CertificateInfo]) -> CertificateChain
     }
 }
 
-/// 构建正确排序的证书链
-/// 处理缺少根CA但有多个中间CA的情况，确保证书按正确的颁发顺序排列
-fn build_certificate_chain(cert_infos: &[CertificateInfo]) -> Vec<CertificateInfo> {
-    let mut certificates = cert_infos.to_vec();
-
-    // 如果只有一个证书，直接返回
-    if certificates.len() <= 1 {
-        return certificates;
-    }
-
-    // 尝试按照颁发关系进行排序
-    let ordered = order_certificates_by_chain(&certificates);
-    if !ordered.is_empty() {
-        return ordered;
-    }
-
-    // 回退到按级别排序
-    certificates.sort_by_key(|c| std::cmp::Reverse(c.chain_level));
-    certificates
-}
-
-/// 识别缺失的CA证书
-fn identify_missing_certificates(certificates: &[CertificateInfo]) -> Vec<MissingCertificateInfo> {
-    let mut missing = Vec::new();
-
-    if certificates.is_empty() {
-        return missing;
-    }
-
-    let has_root_ca = certificates.iter().any(|cert| cert.chain_level == 2);
-    let has_intermediate_ca = certificates.iter().any(|cert| cert.chain_level == 1);
-    let has_end_entity = certificates.iter().any(|cert| cert.chain_level == 0);
-
-    // 如果有终端证书但没有任何CA证书
-    if has_end_entity && !has_intermediate_ca && !has_root_ca {
-        let end_cert = certificates
-            .iter()
-            .find(|cert| cert.chain_level == 0)
-            .unwrap();
-        let empty_string = String::new();
-        let issuer_cn = end_cert
-            .issuer
-            .get("通用名称 (CN)")
-            .unwrap_or(&empty_string);
-        let issuer_o = end_cert.issuer.get("组织名称 (O)").unwrap_or(&empty_string);
-
-        let issuer_name = if !issuer_cn.is_empty() {
-            issuer_cn.clone()
-        } else if !issuer_o.is_empty() {
-            issuer_o.clone()
-        } else {
-            "未知CA".to_string()
-        };
-
-        missing.push(MissingCertificateInfo {
-            subject_name: issuer_name.clone(),
-            issuer_name: "未知".to_string(),
-            certificate_type: "中间CA或根CA".to_string(),
-            chain_level: 1, // 假设是中间CA
-            description: format!("缺少颁发终端证书的CA: {}", issuer_name),
-        });
-    }
-
-    // 如果有中间CA但没有根CA
-    if has_intermediate_ca && !has_root_ca {
-        // 找到链级别最高的中间CA
-        if let Some(top_intermediate) = certificates
-            .iter()
-            .filter(|cert| cert.chain_level == 1)
-            .max_by_key(|cert| {
-                // 简单的启发式：选择序列号最小的（通常是最早颁发的）
-                &cert.serial_number
-            })
-        {
-            let empty_string = String::new();
-            let issuer_cn = top_intermediate
-                .issuer
-                .get("通用名称 (CN)")
-                .unwrap_or(&empty_string);
-            let issuer_o = top_intermediate
-                .issuer
-                .get("组织名称 (O)")
-                .unwrap_or(&empty_string);
-
-            let issuer_name = if !issuer_cn.is_empty() {
-                issuer_cn.clone()
-            } else if !issuer_o.is_empty() {
-                issuer_o.clone()
+/// 单链的链状态文案（沿用历史措辞口径）
+fn single_path_status(chain: &Chain, cert_infos: &[CertificateInfo]) -> String {
+    let has_leaf = !cert_infos[chain.nodes[0]].is_ca;
+    match &chain.terminal {
+        PathTerminal::SelfSignedRoot => {
+            if chain.nodes.len() == 1 {
+                "完整证书链：自签名根证书".to_string()
+            } else if has_leaf && chain.nodes.len() == 2 {
+                "完整证书链：终端证书由根CA直接颁发".to_string()
+            } else if has_leaf {
+                "完整证书链：包含终端证书、中间CA和根证书".to_string()
             } else {
-                "未知根CA".to_string()
-            };
-
-            missing.push(MissingCertificateInfo {
-                subject_name: issuer_name.clone(),
-                issuer_name: issuer_name.clone(), // 根CA是自签名的
-                certificate_type: "根CA".to_string(),
-                chain_level: 2,
-                description: format!("缺少根CA证书: {}", issuer_name),
-            });
+                "CA证书链：包含中间CA和根证书".to_string()
+            }
         }
-    }
-
-    // 检查证书链中是否有断裂（即某个证书的颁发者不在链中）
-    for cert in certificates {
-        if cert.chain_level == 0 || cert.chain_level == 1 {
-            let empty_string = String::new();
-            let issuer_cn = cert.issuer.get("通用名称 (CN)").unwrap_or(&empty_string);
-            let issuer_o = cert.issuer.get("组织名称 (O)").unwrap_or(&empty_string);
-
-            // 检查是否存在对应的颁发者证书
-            let has_issuer = certificates.iter().any(|other_cert| {
-                certificates_match_issuer_subject(&other_cert.subject, &cert.issuer)
-            });
-
-            if !has_issuer && !is_cert_self_signed(cert) {
-                let issuer_name = if !issuer_cn.is_empty() {
-                    issuer_cn.clone()
-                } else if !issuer_o.is_empty() {
-                    issuer_o.clone()
-                } else {
-                    "未知CA".to_string()
-                };
-
-                // 避免重复添加
-                if !missing.iter().any(|m| m.subject_name == issuer_name) {
-                    missing.push(MissingCertificateInfo {
-                        subject_name: issuer_name.clone(),
-                        issuer_name: "未知".to_string(),
-                        certificate_type: if cert.chain_level == 0 {
-                            "中间CA"
-                        } else {
-                            "根CA或上级中间CA"
-                        }
-                        .to_string(),
-                        chain_level: cert.chain_level + 1,
-                        description: format!("缺少颁发证书的CA: {}", issuer_name),
-                    });
-                }
+        PathTerminal::TrustedRoot(_) => "完整证书链：可验证至受信任的根 CA".to_string(),
+        PathTerminal::CrossSignedRoot => {
+            if chain.nodes.len() == 1 {
+                "根证书：交叉签名形式的根CA证书".to_string()
+            } else if has_leaf {
+                "完整证书链：链顶根证书为交叉签名证书，其上级根未包含在文件中，通常不影响证书验证"
+                    .to_string()
+            } else {
+                "CA证书链：链顶根证书为交叉签名证书".to_string()
+            }
+        }
+        PathTerminal::MissingIssuer => {
+            if has_leaf {
+                "不完整证书链：缺少上级CA证书".to_string()
+            } else {
+                "不完整CA链：缺少根CA证书".to_string()
             }
         }
     }
-
-    missing
 }
 
-/// 按照证书链的颁发关系进行排序
-/// 从根CA开始，到终端证书结束
-fn order_certificates_by_chain(certificates: &[CertificateInfo]) -> Vec<CertificateInfo> {
-    let mut ordered = Vec::new();
-    let mut remaining: Vec<_> = certificates.iter().collect();
+/// 从 issuer 主题映射取展示名（CN 优先，其次 O）
+fn display_name(map: &HashMap<String, String>) -> Option<String> {
+    for key in ["通用名称 (CN)", "组织名称 (O)"] {
+        if let Some(value) = map.get(key) {
+            if !value.is_empty() {
+                return Some(value.clone());
+            }
+        }
+    }
+    None
+}
 
-    // 首先找到根证书（自签名的证书）
-    if let Some((index, root)) = remaining
+/// 单链顺序检测：① 链各节点在输入中的位置按 终端 → 根 递增；② 终端证书在 CA 之前
+fn build_order_check(
+    chain: &Chain,
+    cert_infos: &[CertificateInfo],
+    der_by_serial: &HashMap<&str, &Vec<u8>>,
+    leaf_before_ca: bool,
+) -> ChainOrderCheck {
+    // 规范顺序：链节点（终端 → 根）+ 链外证书（保持输入顺序附后）
+    let mut expected_indices: Vec<usize> = chain.nodes.clone();
+    for i in 0..cert_infos.len() {
+        if !chain.nodes.contains(&i) {
+            expected_indices.push(i);
+        }
+    }
+    let expected_order: Vec<ChainOrderEntry> = expected_indices
         .iter()
-        .enumerate()
-        .find(|(_, cert)| is_cert_self_signed(cert))
-    {
-        ordered.push((*root).clone());
-        remaining.remove(index);
+        .map(|&i| chain_order_entry(&cert_infos[i]))
+        .collect();
+    let actual_order: Vec<ChainOrderEntry> = cert_infos.iter().map(chain_order_entry).collect();
+
+    let increasing = chain.nodes.windows(2).all(|w| w[1] > w[0]);
+    let is_correct = increasing && leaf_before_ca;
+
+    let message = if is_correct {
+        format!(
+            "证书顺序符合部署规范（{}）",
+            format_order_entries(&expected_order)
+        )
+    } else if !leaf_before_ca {
+        "终端证书应排在 CA 证书之前（部署规范：终端证书在最前、根CA证书在最后）".to_string()
+    } else {
+        format!(
+            "证书在文件中的排列不符合部署规范，正确顺序应为「{}」\
+（终端证书在前、根CA证书在最后，如 Nginx/Apache 的 fullchain 文件）",
+            format_order_entries(&expected_order)
+        )
+    };
+
+    let corrected_pem = if is_correct {
+        None
+    } else {
+        assemble_corrected_pem(&expected_order, der_by_serial)
+    };
+
+    ChainOrderCheck {
+        is_correct,
+        actual_order,
+        expected_order,
+        message,
+        corrected_pem,
     }
-
-    // 没有自签名根时，优先选择位于链顶的根 CA（如交叉签名根证书）：
-    // 其发行者不匹配任何其他证书的主题
-    if ordered.is_empty() {
-        if let Some((index, root)) = remaining.iter().enumerate().find(|(_, cert)| {
-            cert.chain_level == 2
-                && !remaining
-                    .iter()
-                    .any(|other| certificates_match_issuer_subject(&other.subject, &cert.issuer))
-        }) {
-            ordered.push((*root).clone());
-            remaining.remove(index);
-        }
-    }
-
-    // 如果还没有找到根证书，从链级别最高的证书开始
-    if ordered.is_empty() {
-        if let Some((index, highest)) = remaining
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, cert)| cert.chain_level)
-        {
-            ordered.push((*highest).clone());
-            remaining.remove(index);
-        }
-    }
-
-    // 逐步找到被当前证书颁发的下一级证书
-    while !remaining.is_empty() && !ordered.is_empty() {
-        let current_issuer = &ordered.last().unwrap().subject;
-
-        // 寻找由当前证书颁发的证书（即subject匹配current的issuer）
-        let next_index = remaining
-            .iter()
-            .position(|cert| certificates_match_issuer_subject(current_issuer, &cert.issuer));
-
-        if let Some(index) = next_index {
-            let next_cert = remaining.remove(index);
-            ordered.push(next_cert.clone());
-        } else {
-            // 如果找不到匹配的，按链级别选择最低的证书
-            if let Some((index, lowest)) = remaining
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, cert)| cert.chain_level)
-            {
-                ordered.push((*lowest).clone());
-                remaining.remove(index);
-            } else {
-                break;
-            }
-        }
-    }
-
-    // 如果还有剩余证书，按链级别添加
-    while !remaining.is_empty() {
-        if let Some((index, cert)) = remaining
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, cert)| cert.chain_level)
-        {
-            ordered.push((*cert).clone());
-            remaining.remove(index);
-        }
-    }
-
-    ordered
 }
 
-/// 检查证书是否为自签名证书（subject 与 issuer 完整 DN 一致）
-fn is_cert_self_signed(cert: &CertificateInfo) -> bool {
-    // parse_name 为 subject/issuer 生成相同的键集合，
-    // 因此 HashMap 整体相等即等价于完整 DN 的 DER 级比较，
-    // 避免仅凭 CN 或 O 相同就误判为自签名
-    !cert.subject.is_empty() && cert.subject == cert.issuer
-}
-
-/// 检查两个证书的颁发关系（证书A的subject是否与证书B的issuer一致）
-/// RFC 5280 要求 issuer DN 与签发者的 subject DN 完全一致，
-/// 因此这里做完整的映射相等比较，
-/// 避免仅凭 CN/O/OU 单字段碰撞就判定颁发关系成立
-fn certificates_match_issuer_subject(
-    subject: &std::collections::HashMap<String, String>,
-    issuer: &std::collections::HashMap<String, String>,
-) -> bool {
-    if issuer.is_empty() {
-        return false;
-    }
-
-    // 至少要有一个非空字段参与比较
-    let has_non_empty = issuer.values().any(|value| !value.is_empty());
-    if !has_non_empty {
-        return false;
-    }
-
-    subject == issuer
-}
-
-/// 去重并分析证书链，同时检测输入的段落顺序；
-/// 顺序错误时按部署规范序（终端证书在前、根CA在最后）生成修正后的 PEM。
+/// 去重并分析证书集合：构建单链 + 顺序检测，
+/// 顺序错误时按部署规范序（终端证书在前、根CA在最后）生成修正 PEM。
 /// ders_in_input_order 需与 certificates_in_input_order 同序（提供原始 DER 用于重排）
 fn finalize_certificate_chain(
     certificates_in_input_order: &[CertificateInfo],
     ders_in_input_order: &[Vec<u8>],
 ) -> CertificateChainInfo {
-    let deduped = deduplicate_certificates(certificates_in_input_order);
-    let mut analysis = analyze_certificate_chain(&deduped);
-
-    if let Some(check) = analysis.order_check.as_mut() {
-        if !check.is_correct {
-            let der_by_serial: HashMap<&str, &Vec<u8>> = certificates_in_input_order
-                .iter()
-                .zip(ders_in_input_order.iter())
-                .map(|(cert, der)| (cert.serial_number.as_str(), der))
-                .collect();
-            check.corrected_pem = assemble_corrected_pem(&check.expected_order, &der_by_serial);
+    // 去重（保留首次出现位置，维持输入顺序；重复证书共享序列号，DER 映射不受影响）
+    let mut kept_indices: Vec<usize> = Vec::new();
+    for (i, cert) in certificates_in_input_order.iter().enumerate() {
+        let is_dup = kept_indices
+            .iter()
+            .any(|&j| is_duplicate_certificate(&certificates_in_input_order[j], cert));
+        if !is_dup {
+            kept_indices.push(i);
         }
     }
-
-    analysis
+    let kept: Vec<CertificateInfo> = kept_indices
+        .iter()
+        .map(|&i| certificates_in_input_order[i].clone())
+        .collect();
+    analyze_certificate_chain(&kept, ders_in_input_order)
 }
 
 /// 按部署规范顺序将各证书的 DER 重新组装为标准 PEM 文本
@@ -1169,63 +995,6 @@ fn format_order_entries(entries: &[ChainOrderEntry]) -> String {
         .map(format_order_entry)
         .collect::<Vec<_>>()
         .join(" → ")
-}
-
-/// 检测用户输入的证书段落顺序是否符合部署规范（终端证书在前、根CA证书在最后）。
-/// canonical_root_first 为 build_certificate_chain 的输出（根在前），部署规范序即其逆序。
-/// 少于 2 张证书时无需检测，返回 None
-fn check_input_cert_order(
-    input_order: &[CertificateInfo],
-    canonical_root_first: &[CertificateInfo],
-) -> Option<ChainOrderCheck> {
-    if input_order.len() < 2 {
-        return None;
-    }
-
-    let expected: Vec<ChainOrderEntry> = canonical_root_first
-        .iter()
-        .rev()
-        .map(chain_order_entry)
-        .collect();
-    let actual: Vec<ChainOrderEntry> = input_order.iter().map(chain_order_entry).collect();
-
-    // 仅当规范序中相邻证书的位置可被唯一确定（层级递增或存在真实颁发关系）时
-    // 才做严格的逐位比较；断裂链等无法确定同级先后顺序的场景回退为宽松判定：
-    // 输入的层级序列非降即视为正确，避免误报
-    let order_unambiguous = canonical_root_first.windows(2).all(|pair| {
-        pair[1].chain_level > pair[0].chain_level
-            || certificates_match_issuer_subject(&pair[0].subject, &pair[1].issuer)
-    });
-
-    let is_correct = if order_unambiguous {
-        input_order
-            .iter()
-            .zip(expected.iter())
-            .all(|(cert, entry)| cert.serial_number == entry.serial_number)
-    } else {
-        input_order
-            .windows(2)
-            .all(|pair| pair[1].chain_level >= pair[0].chain_level)
-    };
-
-    let message = if is_correct {
-        "证书链顺序符合部署规范：终端证书在前，根CA证书在最后".to_string()
-    } else {
-        format!(
-            "证书链顺序错误：当前文件中证书排列为「{}」，正确顺序应为「{}」。\
-服务器部署（如 Nginx/Apache 的 fullchain 文件）要求终端证书在最前、根CA证书在最后，请调整各证书段落的先后顺序。",
-            format_order_entries(&actual),
-            format_order_entries(&expected)
-        )
-    };
-
-    Some(ChainOrderCheck {
-        is_correct,
-        actual_order: actual,
-        expected_order: expected,
-        message,
-        corrected_pem: None,
-    })
 }
 
 fn suggest_ca_download_urls(cert: &CertificateInfo) -> Vec<String> {
@@ -1349,154 +1118,22 @@ fn suggest_ca_download_urls(cert: &CertificateInfo) -> Vec<String> {
 mod tests {
     use super::*;
 
-    // ===== 测试 fixture：openssl 生成的自建测试链，无敏感信息 =====
-    // 模拟 DigiCert G2 交叉签名场景：
+    // ===== 测试夹具：openssl 生成的合成测试链，无敏感信息 =====
+    // 生成方式与证书清单见 tests/fixtures/ssl_chain/README.md。
+    // 多路径场景：leaf_g2 → inter_g2 → { cross_g2 → root, root_g2 }
     //   root（自签名根，CA:TRUE 无 pathlen）
-    //   └─ cross_g2（subject=Test Root G2，由 root 交叉签发，CA:TRUE 无 pathlen —— 交叉签名根形态）
+    //   └─ cross_g2（subject=DevTools Test Root G2，由 root 交叉签发，CA:TRUE 无 pathlen）
     //       └─ inter_g2（G2 中间 CA，CA:TRUE pathlen:0）
-    //           └─ leaf（终端证书，CA:FALSE）
-    // 另有 inter（由 root 直接签发的普通中间 CA，pathlen:0）用于不完整链场景
-    const ROOT_PEM: &str = concat!(
-        "-----BEGIN CERTIFICATE-----\n",
-        "MIIDYzCCAkugAwIBAgIUaorjagVzzwX3RWb9XZAteER1spkwDQYJKoZIhvcNAQEL\n",
-        "BQAwOTEeMBwGA1UEAwwVRGV2VG9vbHMgVGVzdCBSb290IENBMRcwFQYDVQQKDA5E\n",
-        "ZXZUb29scyBUZXN0czAeFw0yNjA5MTQxNjAyNDVaFw0zNjA5MTExNjAyNDVaMDkx\n",
-        "HjAcBgNVBAMMFURldlRvb2xzIFRlc3QgUm9vdCBDQTEXMBUGA1UECgwORGV2VG9v\n",
-        "bHMgVGVzdHMwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDDN4srjevC\n",
-        "/3OuJq9kfAb+8kOW4Dll42tjIcDyFKsdec3iLHGANT7j7sIfLwl6h4/+lmh74MmN\n",
-        "2BrLdKiFixNO2bUuKKE1MSWesbxPhYrz0IeQMd/W5L33Px8KFUtK1dpDjhn0SftY\n",
-        "W9YuHf3HMprqHZ00jhUkDRy1r4LW2ekQDhXyqFWkg+PPP24N5+RPxgRdUkO3Uzuh\n",
-        "snCPwVckPNmg/xcp6GuSiHwvcsSfek8xejblG4W6aICDJUoFbABBbRoG108W+yEs\n",
-        "ygfbhYC06Q5KYUGZhCkUDfWk70dEe3ZdhJ3hWk8kLLDuXLuJpn86d3hckahfOqMs\n",
-        "CZlBHRvcurqzAgMBAAGjYzBhMB0GA1UdDgQWBBTBfjvUf1q0bzc+dLSsM17qKgpH\n",
-        "qzAfBgNVHSMEGDAWgBTBfjvUf1q0bzc+dLSsM17qKgpHqzAPBgNVHRMBAf8EBTAD\n",
-        "AQH/MA4GA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAQEAf7Oo0usIdD4o\n",
-        "vc9+juh+D+5INtKYVllNa5TMQV4/LyIVJDN9VCnYJw7PyGu2JYxBpYJAip9cX7eB\n",
-        "BBHXVdG2uK9nh3WxuzfS9h0aIqCgyaU7Quox2VTntZE8zgOH230/rQ9U6YwRH8n3\n",
-        "Ga9RnTPEnQ9vqIyFxaIegZhNLPPZCseSY630yvb+Eh9RlHKvwjRReY5nBWew0MNg\n",
-        "oZKH871PBkJK9gqxYdznBhncjCECo59O6fT/rGYvEp1RONxMhk+aFIRLKe4Ocyg/\n",
-        "Ygszss8DlbNn+oyyob4PiC8JuXF1LVpkKIoHBLshDJiv/VR8b+Ro+mSu42hRzrsC\n",
-        "6rAe9beXnw==\n",
-        "-----END CERTIFICATE-----\n",
-    );
-
-    const INTER_PEM: &str = concat!(
-        "-----BEGIN CERTIFICATE-----\n",
-        "MIIDbjCCAlagAwIBAgIUVHLGHhuV2WTtsBHq2InF3CnIWdswDQYJKoZIhvcNAQEL\n",
-        "BQAwOTEeMBwGA1UEAwwVRGV2VG9vbHMgVGVzdCBSb290IENBMRcwFQYDVQQKDA5E\n",
-        "ZXZUb29scyBUZXN0czAeFw0yNjA5MTQxNjAyNDVaFw0zNjA5MTExNjAyNDVaMEEx\n",
-        "JjAkBgNVBAMMHURldlRvb2xzIFRlc3QgSW50ZXJtZWRpYXRlIENBMRcwFQYDVQQK\n",
-        "DA5EZXZUb29scyBUZXN0czCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEB\n",
-        "AO0jUicO8mn1Q3hEPw+9cqcd0wOYJqCXkQmIIk9VmKBDDS8gHSbue5/xUStpsSo8\n",
-        "ydCyN9BUAvEBH/+THRQfyIwxHjbFYLrmoQUMJtL9Qi31+wIAFCGrtk1p7GJ5S0T7\n",
-        "4f/UtUKcD8kcigbp4D2G+KgbINv7F3kXTBPVJ+gGAR/5DsB2cmV8Xp6bkjFpYRfN\n",
-        "+xgM0qZCLBL2R0oO7QkMkIUr7js5mDUXuiPrixBmnJ6U737QmpC0W+Qvc00JthXt\n",
-        "V5ZAnqIW086wchV2/EEapfQv9rwqLL7KfRJNCzdyEBNhOqGjh/sRr502/iYDAXrs\n",
-        "SNDuPankdulgEf8/X9R/8UECAwEAAaNmMGQwEgYDVR0TAQH/BAgwBgEB/wIBADAO\n",
-        "BgNVHQ8BAf8EBAMCAgQwHQYDVR0OBBYEFI+TDGm+EtydGGF5rLdA3BmupAFdMB8G\n",
-        "A1UdIwQYMBaAFMF+O9R/WrRvNz50tKwzXuoqCkerMA0GCSqGSIb3DQEBCwUAA4IB\n",
-        "AQC4xjPgoGMHXQQ+urlJRWjZg7I0h93q7ZBjSPdmJ34MhuknQUuqiT/Sde0ouWLe\n",
-        "5rscMIET0UyN5tW/kWjCeWsmsxwiiqJkSVQc09pN8Drrdn4ZpGLGpgoF4lKSqFNj\n",
-        "+yuvYkZM62Eo//N3zy8RZhcwJqi9JUYi8CysbFdALMb3JyAkhBW5SYhqPQY56WKF\n",
-        "sYEpbnDg4AdXk9HXcehT93QmQBWLFNG4pkXquPkF/tDI/fFBTce7zr6P75F46/Sp\n",
-        "1f1obBcaFumOKty8SNhQo/voXWfTLtB0kyUcGd3asIHdX9z9muFNu5RHzC1wmT2Y\n",
-        "9S4orCmX5uLNa2IqQOjXOfvO\n",
-        "-----END CERTIFICATE-----\n",
-    );
-
-    const LEAF_PEM: &str = concat!(
-        "-----BEGIN CERTIFICATE-----\n",
-        "MIIDXDCCAkSgAwIBAgIUFhAHh2dK/iIyWiEEIUtme0Tl9SQwDQYJKoZIhvcNAQEL\n",
-        "BQAwQTEmMCQGA1UEAwwdRGV2VG9vbHMgVGVzdCBJbnRlcm1lZGlhdGUgQ0ExFzAV\n",
-        "BgNVBAoMDkRldlRvb2xzIFRlc3RzMB4XDTI2MDkxNDE2MDI0NVoXDTM2MDkxMTE2\n",
-        "MDI0NVowMDEVMBMGA1UEAwwMZXhhbXBsZS50ZXN0MRcwFQYDVQQKDA5EZXZUb29s\n",
-        "cyBUZXN0czCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKtcxnfpYiq2\n",
-        "GZOMVhLaTFuYA++ikzZktRkPOLkBZq2TW73+4FKMMSm0z7Afgh6qyqKE9dCOUqs9\n",
-        "RSvBeQaU7/2kMT1SutM9rMMF0Js1MFC0KEkQwuE2BJQmnQURmJNlRqqdyW+GHYhT\n",
-        "fL6HbHvoNz7sYAtaq0Fg0GRRXfj6DdtT2v3Jg0bPMuaz7boL7xKsYJHc3z1lEu76\n",
-        "ILyXbJmdBrZeKJVM10RHdrF5TRlEC260XOt8rjQWuEVPrcKyw8HcfXhLJhX+rW3u\n",
-        "jzDfCtB5w/mXYvaT6BxxNxu3G+oWuFRQ5YumCkrvxN3JgDRldS6pamn3xS6+d2Fb\n",
-        "PJU6iVbwk88CAwEAAaNdMFswDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCBaAwHQYD\n",
-        "VR0OBBYEFOpUedRyWD3MIhPSakthygYBbsfYMB8GA1UdIwQYMBaAFI+TDGm+Etyd\n",
-        "GGF5rLdA3BmupAFdMA0GCSqGSIb3DQEBCwUAA4IBAQBHG48j0/hBIdgY3PSMxEp1\n",
-        "uMqFnX8Wb8Z/Nu/cDCfuOE9YkALEbf7N2NPP+0G65VkimQGHGv81IY7NNhAc9gE+\n",
-        "aD1k1M2qIHTWwqZXrIA2jRt/JXKwAyQvRaLGHYjpIGkhBr+kQbNBoOIl3aU8ntU6\n",
-        "W0lXtXvoD58pBu09FC79Ar8nZJB7V2Z2+X9MSdG9Q4k1E7JVRTYpa/E8GtGqYLGk\n",
-        "8RIEqIw9QG/ONN8XGdadiDNrEF+C70p39CTG2qXCtcK80Z0KVUbyVaw+IHGRJFWp\n",
-        "FHIPbuh4VTcFgt9knZP4bLu2NU0jrJ+oFdgd6PV7MwebVK/5EdHxriNH645hEqJR\n",
-        "-----END CERTIFICATE-----\n",
-    );
-
-    const CROSS_G2_PEM: &str = concat!(
-        "-----BEGIN CERTIFICATE-----\n",
-        "MIIDYzCCAkugAwIBAgIUVHLGHhuV2WTtsBHq2InF3CnIWdwwDQYJKoZIhvcNAQEL\n",
-        "BQAwOTEeMBwGA1UEAwwVRGV2VG9vbHMgVGVzdCBSb290IENBMRcwFQYDVQQKDA5E\n",
-        "ZXZUb29scyBUZXN0czAeFw0yNjA5MTQxNjAyNDVaFw0zNjA5MTExNjAyNDVaMDkx\n",
-        "HjAcBgNVBAMMFURldlRvb2xzIFRlc3QgUm9vdCBHMjEXMBUGA1UECgwORGV2VG9v\n",
-        "bHMgVGVzdHMwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCpaBtrtXnn\n",
-        "rYIHO4CDBSCWHkdglRcJatWMJ8rft/PUbqVD+HcLk6P9GAsFKVM84OEmmbyPG3Xc\n",
-        "5DOGS2QH5okrk9SxF5CueockQU3IwQnMWluU5gOd/nHyBnFu2Dzjvssdu1sWMkvW\n",
-        "H2517uFwFMnZg0CsXDXT4V7IpNBMXJdHIR6iwywOGfsgb4Djx2UtRKrzL2Hi3Tk8\n",
-        "JBle28X+AlQOnHGtt3KFywal06TCVA1XDxZLqTjIp1n3BjrtM48WSFkzB7DI2HFl\n",
-        "vbrlxTj5Zm8ydhM7/u+GdHpRDoD1Wz09wx6a/hIYfyf4ucw81K/ukWjUXyw/LoK6\n",
-        "rnxMz0HZw1NZAgMBAAGjYzBhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQD\n",
-        "AgIEMB0GA1UdDgQWBBRMpzGoHsiPdJFQkbtw3l1MFfYKhzAfBgNVHSMEGDAWgBTB\n",
-        "fjvUf1q0bzc+dLSsM17qKgpHqzANBgkqhkiG9w0BAQsFAAOCAQEANWkuudkEioZH\n",
-        "cbeXxRL0kkVk+Ztr/g6cpEOuS7rqUx1BWtlcJrR9nB3kmlQc2CvMuUIU0V4cgJSB\n",
-        "OyU1YjB7Vp9ZZKVY33YtccRAdk1CCrdCeU76l/VwU+wfsQXLsSt44gzw8/nlWr/m\n",
-        "endWnuFufc4nmIugNY8NFJhC6So4xFVY4XpbwdZnfJE+VjFMGWoYBqWMiFMfc9bd\n",
-        "YqPQe5l4j7PzM9LFXvtM4VG1GRZQI+qhqxISzO+EFu0OZ8vupiZwjyf9lDfl/AwU\n",
-        "m0qa+imEzoDLL9VYxJHpVh4/pzvJ8jSOi/9eq7Ohk6hkMN0WDbZ+BeFgwqlzByz4\n",
-        "HedvBTY+Eg==\n",
-        "-----END CERTIFICATE-----\n",
-    );
-
-    const INTER_G2_PEM: &str = concat!(
-        "-----BEGIN CERTIFICATE-----\n",
-        "MIIDaDCCAlCgAwIBAgIUQ4paTG2QIq5V/73op0v2HfL2+jcwDQYJKoZIhvcNAQEL\n",
-        "BQAwOTEeMBwGA1UEAwwVRGV2VG9vbHMgVGVzdCBSb290IEcyMRcwFQYDVQQKDA5E\n",
-        "ZXZUb29scyBUZXN0czAeFw0yNjA5MTQxNjAyNDVaFw0zNjA5MTExNjAyNDVaMDsx\n",
-        "IDAeBgNVBAMMF0RldlRvb2xzIFRlc3QgRzIgVExTIENBMRcwFQYDVQQKDA5EZXZU\n",
-        "b29scyBUZXN0czCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALSrIu7U\n",
-        "HURJ6ewNRYNr3DgCg0rTQOMpD5EYrJUulCkDdmZcdTSt61yuOcvVj74Tcfh8eR/z\n",
-        "xZridOzat9nIO58pFI+RrxyfwQ1O5jKFIXAoSvY/LGHdZHqGK4opADkKMFLiwRrB\n",
-        "5JULrdNIGDdl1e8sxbomgH+yN4VahZmSQQqRc0WFpEFcrzL9HZ5kOTER9gHa6jsA\n",
-        "DQ3jG7Gb42kfTFn0jR+DBWtG05BAPSVmV+9FOLVpICOonvBrqwh04gTKb8JBVKq2\n",
-        "rj2Cj2HJKYU8RXIC7I86r6w+IaE7GSWRa6ACRRO6gKsdyjHOWiqtjugRAM6G91rT\n",
-        "6ems9nUqDr8nlosCAwEAAaNmMGQwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8B\n",
-        "Af8EBAMCAgQwHQYDVR0OBBYEFF11bajCkCiUl8ABPRZC5Ku4/gd+MB8GA1UdIwQY\n",
-        "MBaAFEynMageyI90kVCRu3DeXUwV9gqHMA0GCSqGSIb3DQEBCwUAA4IBAQA6lueC\n",
-        "EMCjRdcFy7/9ntf302k0CY1CJriXvt5AwsQ1tynwsVJJaIywCpOhNUxrTz32ShqM\n",
-        "vcclBE4tSo0bQ1lGeyVIBM+b+Qmbskcs/KSM01dSMWu7K5DKYKkHS3w63riP1RAU\n",
-        "BzQmKM9uwyoS+7Viw26w3q6LiJazV2XKRSwo5VmJJxUW5GUCADxDFM072TJ6vI8y\n",
-        "ohOWkLIH9xuX6quEcWa4I+XXohjw2QlPYiUfixV17DR5lIBzECn3egtyJmEWGnoy\n",
-        "RTQ0zaB+lTnOa3Jk/NGag/PGZqLaKIg57T0n1gMix86M/f+oa7w7AZAktUUp5ZqI\n",
-        "jvBaCR4Ty3T906Oz\n",
-        "-----END CERTIFICATE-----\n",
-    );
-
-    const LEAF_G2_PEM: &str = concat!(
-        "-----BEGIN CERTIFICATE-----\n",
-        "MIIDWTCCAkGgAwIBAgIUE6i821EpSouofXrG7aIXcieWvlkwDQYJKoZIhvcNAQEL\n",
-        "BQAwOzEgMB4GA1UEAwwXRGV2VG9vbHMgVGVzdCBHMiBUTFMgQ0ExFzAVBgNVBAoM\n",
-        "DkRldlRvb2xzIFRlc3RzMB4XDTI2MDkxNDE2MjEwNFoXDTM2MDkxMTE2MjEwNFow\n",
-        "MzEYMBYGA1UEAwwPZXhhbXBsZS1nMi50ZXN0MRcwFQYDVQQKDA5EZXZUb29scyBU\n",
-        "ZXN0czCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJrbAzyU48qDf3Uv\n",
-        "zU9d23tJ1pyVuF3WBMGw8dTM0s3PEwxt2+3JIrM0tCnyAYlUsg3+Hp0uOVfNTNqz\n",
-        "TFkEx2pTjAVhACT3kdEiZGKvBRDh6QIHj2tEqT2Q7yPYbH0ZxEScfoBXaRunqJ97\n",
-        "Gx8i9gBR4GEbzHvbjUrY7W4xSRCDi5kH/lWRs5xs8Vfbxqa5VshaVURp0T/AkjR/\n",
-        "ENy8BkT/MkYAJZwLUXmkGnnQBy9Faxl99r/XNQqS/1eB+pgl6CTTW/Iflean6IYf\n",
-        "i5aFZfou1KlF3WXlN5r54gKagIowWFII5HpGsSRI3MrpCG8X92JYlkmxnL2air0X\n",
-        "4venEC8CAwEAAaNdMFswDAYDVR0TAQH/BAIwADALBgNVHQ8EBAMCBaAwHQYDVR0O\n",
-        "BBYEFOfGh5j1ynaWK1NKFUPkhab2xYraMB8GA1UdIwQYMBaAFF11bajCkCiUl8AB\n",
-        "PRZC5Ku4/gd+MA0GCSqGSIb3DQEBCwUAA4IBAQApelUuQHGx3Qa8T0dleOuy6KDx\n",
-        "dTNv/Gz1Isk0+inUE97qZZE4twLGLU0jMMlpRhDKS5e9Yg+6WWTnCBAeEHQOU+nM\n",
-        "Sblskhow7kro0+Su1Hrc05p/LU2R8xT95Pp0ATqPX/Z4IodzYwwIO4bcd94K+xJf\n",
-        "KU/h/hUOCmDxdOL+sQvWTKmZy5TI1z4YHFWb5TLKT/Afegf/sdxAXpIKGVej2wOO\n",
-        "Yhfplzbo2g+Yok56DmQCHb+O8IBvEDz0SFZnjy4Do109Re1H/Iz4EVTYArn6m6Hm\n",
-        "rMGU5QtKR24u3AsBrgs9Q2Z2PJQvNXfycKB4bME4jtXIgh2UDvyJswu7fUJK\n",
-        "-----END CERTIFICATE-----\n",
-    );
+    //           └─ leaf_g2（终端证书，CA:FALSE）
+    //   root_g2（自签名根，与 cross_g2 同 subject DN，CA:TRUE 无 pathlen）
+    // 另有 inter（由 root 直接签发的普通中间 CA，pathlen:0）与 leaf 用于单链 / 不完整链场景
+    const ROOT_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/root.pem");
+    const INTER_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/inter.pem");
+    const LEAF_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/leaf.pem");
+    const CROSS_G2_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/cross_g2.pem");
+    const INTER_G2_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/inter_g2.pem");
+    const LEAF_G2_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/leaf_g2.pem");
+    const ROOT_G2_PEM: &str = include_str!("../../tests/fixtures/ssl_chain/root_g2.pem");
 
     /// 解析单个 PEM 证书。DER 数据被故意泄漏（'static），
     /// 以绕过 X509Certificate 对 DER 缓冲区的借用约束，仅用于测试
@@ -1525,13 +1162,17 @@ mod tests {
             .chain_level
     }
 
+    fn order_check(chain: &CertificateChainInfo) -> &ChainOrderCheck {
+        chain.order_check.as_ref().expect("应提供顺序检测结果")
+    }
+
     #[test]
     fn test_cross_signed_root_chain_is_complete() {
-        // 回归场景：leaf + G2中间CA + 交叉签名根，不应再误报"缺少根CA证书"
+        // leaf_g2 + G2中间CA + 交叉签名根：链顶无 pathlen 的非自签名 CA 视为交叉签名根
         let chain = parse_chain(&[LEAF_G2_PEM, INTER_G2_PEM, CROSS_G2_PEM]);
 
         assert_eq!(chain.certificates.len(), 3);
-        assert_eq!(level_of_cn(&chain, "example-g2.test"), 0);
+        assert_eq!(level_of_cn(&chain, "g2.example.test"), 0);
         assert_eq!(level_of_cn(&chain, "DevTools Test G2 TLS CA"), 1);
         assert_eq!(level_of_cn(&chain, "DevTools Test Root G2"), 2);
 
@@ -1539,8 +1180,74 @@ mod tests {
         assert!(chain.chain_status.contains("完整证书链"));
         assert!(chain.chain_status.contains("交叉签名"));
         assert!(chain.missing_certificates.is_empty());
-        // 排序后链顶应为根 CA
-        assert_eq!(chain.certificates[0].chain_level, 2);
+        // 输出顺序：链（终端在前）
+        assert_eq!(chain.certificates[0].chain_level, 0);
+        assert_eq!(chain.certificates[2].chain_level, 2);
+        let check = order_check(&chain);
+        assert!(check.is_correct, "{}", check.message);
+    }
+
+    #[test]
+    fn test_dual_root_uses_single_chain_with_self_signed_branch() {
+        // 五证书集合：leaf_g2 → inter_g2 → { cross_g2 → root, root_g2 }
+        // 单链构建只走一条链：优先经自签名根 root_g2 的分支，cross_g2/root 附在链后
+        let chain = parse_chain(&[
+            LEAF_G2_PEM,
+            INTER_G2_PEM,
+            CROSS_G2_PEM,
+            ROOT_G2_PEM,
+            ROOT_PEM,
+        ]);
+
+        assert!(chain.is_full_chain, "chain_status: {}", chain.chain_status);
+        assert!(
+            !chain.chain_status.contains("条链路径"),
+            "{}",
+            chain.chain_status
+        );
+
+        // 链：leaf_g2 → inter_g2 → root_g2（自签名分支），其余证书按输入顺序附后
+        assert_eq!(chain.certificates.len(), 5);
+        let cns: Vec<String> = chain
+            .certificates
+            .iter()
+            .map(|c| c.subject.get("通用名称 (CN)").cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            cns,
+            vec![
+                "g2.example.test".to_string(),
+                "DevTools Test G2 TLS CA".to_string(),
+                "DevTools Test Root G2".to_string(),
+                "DevTools Test Root G2".to_string(),
+                "DevTools Test Root CA".to_string(),
+            ]
+        );
+        let check = order_check(&chain);
+        assert!(check.is_correct, "{}", check.message);
+        assert_eq!(check.expected_order.len(), 5);
+        assert_eq!(check.expected_order[0].role, "终端证书");
+    }
+
+    #[test]
+    fn test_swapped_cross_cert_order_reports_error_with_correction() {
+        // 交叉证书交叉签发场景下把中间CA放到交叉根之后：链位置不递增 → 顺序错误
+        let chain = parse_chain(&[LEAF_G2_PEM, CROSS_G2_PEM, INTER_G2_PEM]);
+
+        let check = order_check(&chain);
+        assert!(!check.is_correct, "{}", check.message);
+        assert!(
+            check.message.contains("不符合部署规范"),
+            "{}",
+            check.message
+        );
+
+        let corrected = check.corrected_pem.clone().expect("顺序错误应提供修正 PEM");
+        assert_eq!(corrected.matches("-----BEGIN CERTIFICATE-----").count(), 3);
+
+        // 修正后的 PEM 重新解析：顺序检测应通过
+        let reparsed = parse_pem_certificate(corrected).expect("修正后的 PEM 应可解析");
+        assert!(order_check(&reparsed).is_correct);
     }
 
     #[test]
@@ -1548,10 +1255,9 @@ mod tests {
         // 终端 → 中间 → 根：符合部署规范（Nginx/Apache fullchain 顺序）
         let chain = parse_chain(&[LEAF_PEM, INTER_PEM, ROOT_PEM]);
 
-        let check = chain.order_check.expect("应返回顺序检测结果");
-        assert!(check.is_correct, "message: {}", check.message);
+        let check = order_check(&chain);
+        assert!(check.is_correct, "{}", check.message);
         assert!(check.corrected_pem.is_none());
-        assert_eq!(check.actual_order[0].role, "终端证书");
         assert_eq!(check.expected_order[0].role, "终端证书");
         // 顺序检测不影响链完整性判定
         assert!(chain.is_full_chain, "chain_status: {}", chain.chain_status);
@@ -1562,29 +1268,20 @@ mod tests {
         // 根 → 中间 → 终端：三段位置全部放错，应提示并给出修正后的 PEM
         let chain = parse_chain(&[ROOT_PEM, INTER_PEM, LEAF_PEM]);
 
-        let check = chain.order_check.expect("应返回顺序检测结果");
+        let check = order_check(&chain);
         assert!(!check.is_correct);
-        assert!(
-            check.message.contains("证书链顺序错误"),
-            "{}",
-            check.message
-        );
-        assert_eq!(check.actual_order[0].role, "根CA证书");
+        // 全反序输入同时违反「终端在 CA 之前」与「链位置递增」，命中前者文案
+        assert!(check.message.contains("部署规范"), "{}", check.message);
         assert_eq!(check.expected_order[0].role, "终端证书");
 
         // 修正后的 PEM 应包含全部 3 张证书
-        let corrected = check.corrected_pem.expect("应提供修正后的 PEM");
+        let corrected = check.corrected_pem.clone().expect("应提供修正后的 PEM");
         assert_eq!(corrected.matches("-----BEGIN CERTIFICATE-----").count(), 3);
 
         // 用修正后的 PEM 重新解析，顺序检测应通过
         let reparsed = parse_pem_certificate(corrected).expect("修正后的 PEM 应可解析");
         assert_eq!(reparsed.certificates.len(), 3);
-        let reparsed_check = reparsed.order_check.expect("应返回顺序检测结果");
-        assert!(
-            reparsed_check.is_correct,
-            "message: {}",
-            reparsed_check.message
-        );
+        assert!(order_check(&reparsed).is_correct);
     }
 
     #[test]
@@ -1592,7 +1289,7 @@ mod tests {
         // 终端 → 根 → 中间：根与中间CA位置放错
         let chain = parse_chain(&[LEAF_PEM, ROOT_PEM, INTER_PEM]);
 
-        let check = chain.order_check.expect("应返回顺序检测结果");
+        let check = order_check(&chain);
         assert!(!check.is_correct);
         assert!(check.corrected_pem.is_some());
     }
@@ -1602,33 +1299,59 @@ mod tests {
         // 交叉签名根场景下 leaf-first 输入同样应判定为顺序正确
         let chain = parse_chain(&[LEAF_G2_PEM, INTER_G2_PEM, CROSS_G2_PEM]);
 
-        let check = chain.order_check.expect("应返回顺序检测结果");
-        assert!(check.is_correct, "message: {}", check.message);
+        let check = order_check(&chain);
+        assert!(check.is_correct, "{}", check.message);
     }
 
     #[test]
-    fn test_broken_chain_falls_back_to_lenient_level_check() {
-        // 链断裂（缺少中间CA）：leaf → root 输入层级非降，不应误报顺序错误
+    fn test_broken_chain_leaf_first_order_not_flagged() {
+        // 链断裂（缺少中间CA）：leaf → root 输入满足「终端在 CA 之前」，不应误报顺序错误
         let chain = parse_chain(&[LEAF_PEM, ROOT_PEM]);
 
-        let check = chain.order_check.expect("应返回顺序检测结果");
-        assert!(check.is_correct, "message: {}", check.message);
+        assert!(order_check(&chain).is_correct);
+        // 断裂链不完整：终端缺少上级
+        assert!(!chain.is_full_chain, "chain_status: {}", chain.chain_status);
     }
 
     #[test]
-    fn test_single_cert_has_no_order_check() {
-        let chain = parse_chain(&[ROOT_PEM]);
-        assert!(chain.order_check.is_none());
+    fn test_leaf_after_ca_flags_order_error() {
+        // 根 → 终端：终端证书排在 CA 之后，顺序错误
+        let chain = parse_chain(&[ROOT_PEM, LEAF_PEM]);
+
+        let check = order_check(&chain);
+        assert!(!check.is_correct);
+        assert!(
+            check.message.contains("终端证书应排在 CA 证书之前"),
+            "{}",
+            check.message
+        );
     }
 
     #[test]
     fn test_incomplete_chain_with_pathlen_intermediate_still_warns() {
-        // leaf + 带 pathlen 的中间CA（发行者不在链中）仍应提示缺少根CA
+        // leaf + 带 pathlen 的中间CA（发行者不在链中）仍应提示缺少上级
         let chain = parse_chain(&[LEAF_PEM, INTER_PEM]);
 
         assert!(!chain.is_full_chain);
-        assert!(chain.chain_status.contains("缺少根CA证书"));
+        assert!(
+            chain.chain_status.contains("不完整证书链"),
+            "{}",
+            chain.chain_status
+        );
         assert!(!chain.missing_certificates.is_empty());
+        assert!(!chain.ca_download_urls.is_empty());
+    }
+
+    #[test]
+    fn test_intermediate_only_chain_warns_missing_root() {
+        let chain = parse_chain(&[INTER_PEM]);
+
+        assert!(!chain.is_full_chain);
+        assert!(
+            chain.chain_status.contains("不完整CA链：缺少根CA证书"),
+            "{}",
+            chain.chain_status
+        );
     }
 
     #[test]
@@ -1637,7 +1360,11 @@ mod tests {
 
         assert_eq!(chain.certificates[0].chain_level, 2);
         assert!(chain.is_full_chain);
-        assert!(chain.chain_status.contains("自签名根证书"));
+        assert!(
+            chain.chain_status.contains("自签名根证书"),
+            "{}",
+            chain.chain_status
+        );
     }
 
     #[test]
@@ -1646,7 +1373,11 @@ mod tests {
 
         assert_eq!(chain.certificates[0].chain_level, 2);
         assert!(chain.is_full_chain);
-        assert!(chain.chain_status.contains("交叉签名"));
+        assert!(
+            chain.chain_status.contains("交叉签名"),
+            "{}",
+            chain.chain_status
+        );
     }
 
     #[test]
@@ -1680,98 +1411,13 @@ mod tests {
         assert_eq!(determine_chain_level(leaf, &all), 0);
     }
 
-    fn cert_info(
-        subject: HashMap<String, String>,
-        issuer: HashMap<String, String>,
-    ) -> CertificateInfo {
-        CertificateInfo {
-            subject,
-            issuer,
-            validity: ValidityInfo {
-                not_before: String::new(),
-                not_after: String::new(),
-                days_until_expiry: 0,
-            },
-            serial_number: "01".to_string(),
-            signature_algorithm: "SHA256WithRSA".to_string(),
-            public_key_info: PublicKeyInfo {
-                key_type: "RSA".to_string(),
-                key_size: Some(2048),
-                algorithm: "rsaEncryption".to_string(),
-            },
-            extensions: Vec::new(),
-            sans: Vec::new(),
-            chain_level: 0,
-            certificate_type: None,
-            brand: None,
-            sha1_fingerprint: None,
-            sha256_fingerprint: None,
-        }
-    }
-
-    fn name_map(fields: &[(&str, &str)]) -> HashMap<String, String> {
-        fields
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect()
-    }
-
     #[test]
-    fn test_is_cert_self_signed_requires_full_dn() {
-        // subject == issuer（完整 DN 一致）=> 自签名
-        let identical = name_map(&[("通用名称 (CN)", "Test Root"), ("组织名称 (O)", "Test Org")]);
-        assert!(is_cert_self_signed(&cert_info(
-            identical.clone(),
-            identical
-        )));
+    fn test_duplicate_certificates_are_deduplicated() {
+        // 重复段落（同序列号）应被去重后再做链分析
+        let chain = parse_chain(&[LEAF_PEM, INTER_PEM, ROOT_PEM, INTER_PEM, LEAF_PEM]);
 
-        // 仅 O 相同（CN 不同）=> 不再误判为自签名
-        let subject = name_map(&[("通用名称 (CN)", "Test Root"), ("组织名称 (O)", "Test Org")]);
-        let issuer = name_map(&[
-            ("通用名称 (CN)", "Test Issuer"),
-            ("组织名称 (O)", "Test Org"),
-        ]);
-        assert!(!is_cert_self_signed(&cert_info(subject, issuer)));
-    }
-
-    #[test]
-    fn test_match_issuer_subject_requires_full_dn() {
-        let subject = name_map(&[
-            ("通用名称 (CN)", "DigiCert Global Root G2"),
-            ("组织名称 (O)", "DigiCert Inc"),
-            ("组织单位 (OU)", "www.digicert.com"),
-        ]);
-
-        // 完整 DN 一致 => 匹配
-        let issuer = name_map(&[
-            ("通用名称 (CN)", "DigiCert Global Root G2"),
-            ("组织名称 (O)", "DigiCert Inc"),
-            ("组织单位 (OU)", "www.digicert.com"),
-        ]);
-        assert!(certificates_match_issuer_subject(&subject, &issuer));
-
-        // 仅 O 碰撞 => 不匹配
-        let o_collision = name_map(&[
-            ("通用名称 (CN)", "Other CA"),
-            ("组织名称 (O)", "DigiCert Inc"),
-        ]);
-        assert!(!certificates_match_issuer_subject(&subject, &o_collision));
-
-        // 仅 OU 碰撞 => 不匹配
-        let ou_collision = name_map(&[
-            ("通用名称 (CN)", "Other CA"),
-            ("组织单位 (OU)", "www.digicert.com"),
-        ]);
-        assert!(!certificates_match_issuer_subject(&subject, &ou_collision));
-
-        // issuer 字段在 subject 中缺失 => 不匹配
-        let missing_field = name_map(&[("通用名称 (CN)", "DigiCert Global Root G2")]);
-        assert!(!certificates_match_issuer_subject(&subject, &missing_field));
-
-        // 空 issuer => 不匹配
-        assert!(!certificates_match_issuer_subject(
-            &subject,
-            &HashMap::new()
-        ));
+        assert_eq!(chain.certificates.len(), 3);
+        assert!(chain.is_full_chain);
+        assert!(order_check(&chain).is_correct);
     }
 }

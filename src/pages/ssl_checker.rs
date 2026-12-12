@@ -73,16 +73,18 @@ enum ResultTab {
     Certificate,
     Chain,
     Cipher,
+    Clients,
     Cve,
     Security,
 }
 
 impl ResultTab {
-    const ALL: [ResultTab; 6] = [
+    const ALL: [ResultTab; 7] = [
         ResultTab::Overview,
         ResultTab::Certificate,
         ResultTab::Chain,
         ResultTab::Cipher,
+        ResultTab::Clients,
         ResultTab::Cve,
         ResultTab::Security,
     ];
@@ -93,6 +95,7 @@ impl ResultTab {
             ResultTab::Certificate => t("证书信息"),
             ResultTab::Chain => t("证书链"),
             ResultTab::Cipher => t("加密套件"),
+            ResultTab::Clients => t("客户端兼容"),
             ResultTab::Cve => t("CVE 漏洞"),
             ResultTab::Security => t("安全评估"),
         }
@@ -541,6 +544,7 @@ impl SslChecker {
             ResultTab::Certificate => self.render_certificate(cx),
             ResultTab::Chain => self.render_chain(cx),
             ResultTab::Cipher => self.render_cipher(cx),
+            ResultTab::Clients => self.render_clients(cx),
             ResultTab::Cve => self.render_cve(cx),
             ResultTab::Security => self.render_security(cx),
         };
@@ -966,11 +970,13 @@ impl SslChecker {
             );
         }
 
-        // ---- 链关系图（垂直节点 + ↓ 箭头）----
+        // ---- 链关系图（垂直节点 + ↓ 箭头；只画服务器返回的链）----
+        // 根在上：反转链顺序（终端在前 → 根最后）
+        let reversed: Vec<usize> = (0..chain.certificates.len()).rev().collect();
         let mut diagram = div().flex().flex_col().gap_2();
-        let last = chain.certificates.len().saturating_sub(1);
-        for (i, node) in chain.certificates.iter().enumerate() {
-            diagram = diagram.child(self.chain_node(i, node, cx));
+        let last = reversed.len().saturating_sub(1);
+        for (i, &idx) in reversed.iter().enumerate() {
+            diagram = diagram.child(self.chain_node(idx, &chain.certificates[idx], cx));
             if i != last {
                 diagram = diagram.child(
                     div()
@@ -980,6 +986,22 @@ impl SslChecker {
                         .text_color(cx.theme().colors.muted_foreground)
                         .child("↓"),
                 );
+            }
+        }
+
+        // 根证书由客户端信任库提供（服务器未发送）时，在完整链末端补一个信任锚节点
+        if chain.is_complete && !chain.root_in_chain {
+            if let Some(anchor) = chain.trust_anchor_info.as_deref() {
+                diagram = diagram
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .text_color(cx.theme().colors.muted_foreground)
+                            .child("↓"),
+                    )
+                    .child(self.trust_anchor_node(anchor, cx));
             }
         }
 
@@ -1004,10 +1026,9 @@ impl SslChecker {
             );
         }
 
-        let diagram_card = ui::card(cx)
-            .child(ui::card_header(t("证书链关系图"), cx))
-            .child(diagram)
-            .child(legend);
+        let mut diagram_card = ui::card(cx).child(ui::card_header(t("证书链关系图"), cx));
+
+        diagram_card = diagram_card.child(diagram).child(legend);
 
         // ---- 分析总结 ----
         let anchor_line = chain.trust_anchor_info.as_ref().map(|anchor| {
@@ -1270,9 +1291,119 @@ impl SslChecker {
         ui::panel(cx).child(col)
     }
 
+    /// 信任锚节点：路径终点为受信任根（服务器未发送、由客户端信任库提供）时展示
+    fn trust_anchor_node(&self, anchor: &str, cx: &App) -> Div {
+        let theme = cx.theme().clone();
+        ui::panel(cx)
+            .w_full()
+            .max_w(px(680.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(ui::badge(t("受信任根 CA"), tone_color(Tone::Success, cx)))
+                    .child(ui::badge(t("客户端信任库"), tone_color(Tone::Muted, cx))),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(anchor.to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.colors.muted_foreground)
+                    .child(t(
+                        "证书链锚定到此受信任根；根证书由客户端信任库提供，服务器无需发送",
+                    )),
+            )
+    }
+
     // -----------------------------------------------------------------------
     // Tab 4：加密套件
     // -----------------------------------------------------------------------
+
+    /// Tab 5：模拟低版本客户端握手兼容性（老系统 / 老浏览器能否连上）
+    fn render_clients(&self, cx: &mut Context<Self>) -> Div {
+        let info = match self.info.as_ref() {
+            Some(info) => info,
+            None => return ui::card(cx).child(ui::empty_hint(t("未获取到客户端兼容性信息"), cx)),
+        };
+        let clients = match info.client_compatibility.as_ref() {
+            Some(clients) if !clients.is_empty() => clients,
+            _ => {
+                return ui::card(cx).child(ui::empty_hint(t("未获取到客户端兼容性信息"), cx));
+            }
+        };
+
+        let supported_count = clients.iter().filter(|c| c.supported).count();
+        let total = clients.len();
+        let summary_tone = if supported_count == total {
+            Tone::Success
+        } else if supported_count == 0 {
+            Tone::Danger
+        } else {
+            Tone::Warning
+        };
+
+        let mut card = ui::card(cx)
+            .child(
+                ui::card_header(t("客户端兼容性（模拟真实握手）"), cx).child(ui::badge(
+                    &format!("{} / {} {}", supported_count, total, t("支持")),
+                    tone_color(summary_tone, cx),
+                )),
+            )
+            .child(ui::hint_text(
+                t(
+                    "按各系统的 TLS 版本与加密套件画像向服务器发起真实握手：若服务器拒绝了该客户端的全部组合，对应设备将无法连接此站点",
+                ),
+                cx,
+            ));
+
+        for client in clients {
+            let (status_text, tone) = if client.supported {
+                (t("支持"), Tone::Success)
+            } else {
+                (t("不支持"), Tone::Danger)
+            };
+            let mut meta = div().flex().flex_wrap().items_center().gap_2();
+            meta = meta.child(ui::badge(status_text, tone_color(tone, cx)));
+            if let Some(protocol) = &client.protocol {
+                meta = meta.child(ui::badge(protocol, tone_color(Tone::Primary, cx)));
+            }
+
+            card = card.child(
+                ui::panel(cx)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(client.client.clone()),
+                            )
+                            .child(meta),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().colors.muted_foreground)
+                            .child(match &client.cipher {
+                                Some(cipher) => format!("{}: {}", t("协商套件"), cipher),
+                                None => client.reason.clone(),
+                            }),
+                    ),
+            );
+        }
+
+        div().flex().flex_col().gap_3().child(card)
+    }
 
     fn render_cipher(&self, cx: &mut Context<Self>) -> Div {
         let info = match self.info.as_ref() {
