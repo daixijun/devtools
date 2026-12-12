@@ -81,6 +81,7 @@ impl Render for ToolWindow {
                     .id("tool-page-scroll")
                     .flex()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .items_start()
                     .overflow_y_scroll()

@@ -58,7 +58,14 @@ pub fn new_editor(
 ///
 /// 工具名/描述由 ToolWindow 页头展示，页面内不再重复标题（原 themed_header）。
 pub fn tool_page(id: &'static str) -> gpui::Stateful<Div> {
-    div().id(id).flex().flex_col().w_full().p_4().gap_4()
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .p_4()
+        .gap_4()
 }
 
 /// 卡片容器（macOS 分组卡：无边框，靠 popover 底色与页面分层）。
@@ -67,6 +74,7 @@ pub fn card(cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
+        .min_w_0()
         .gap_2()
         .p_4()
         .rounded(theme.radius_lg)
@@ -138,6 +146,7 @@ pub fn panel(cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
+        .min_w_0()
         .gap_2()
         .p_3()
         .rounded(theme.radius)
@@ -193,17 +202,23 @@ pub fn file_row(path: &str, cx: &App) -> Div {
 // ---------------------------------------------------------------------------
 
 fn banner(text: &str, bg: gpui::Hsla, fg: gpui::Hsla, radius: gpui::Pixels) -> Div {
+    // 裸文本直接放在 flex-row 下时，GPUI 的 TextLayout 在 MinContent 测量阶段
+    // 不折行，Taffy 会把单行全宽当作 min-width: auto，导致长文案横向撑破容器。
+    // 外包 min_w_0().max_w_full()：横向允许 flex-shrink 折行，调用方切换为
+    // flex_col().items_start() 时也能受父宽约束换行且不干扰垂直主轴高度。
     div()
         .flex()
         .items_center()
         .gap_2()
+        .w_full()
+        .min_w_0()
         .px_3()
         .py_2()
         .rounded(radius)
         .bg(bg)
         .text_size(px(13.))
         .text_color(fg)
-        .child(text.to_string())
+        .child(div().min_w_0().max_w_full().child(text.to_string()))
 }
 
 /// 错误横条（内联，无边框）。
@@ -537,6 +552,7 @@ pub fn icon_button(id: &'static str, icon: impl IconNamed) -> Button {
 pub fn hint_text(text: &str, cx: &App) -> Div {
     let theme = cx.theme().clone();
     div()
+        .min_w_0()
         .text_size(px(12.))
         .text_color(theme.colors.muted_foreground)
         .child(text.to_string())

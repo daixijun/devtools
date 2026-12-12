@@ -780,7 +780,7 @@ impl SslChecker {
 
         // 证书过期/自签名/域名不匹配等标准验证失败也会拿到完整诊断，
         // 失败原因必须显式呈现，不能让用户误以为是正常结果
-        let mut overview = div().flex().flex_col().gap_3();
+        let mut overview = div().flex().flex_col().w_full().min_w_0().gap_3();
         // 连接来源横幅：指定 IP / hosts 绑定都会改变「这次检测连的谁」，
         // 放在最前面显式呈现，避免把本地覆盖的结果误读成公网状态
         if let Some(binding) = info.hosts_binding.as_ref() {
@@ -957,9 +957,9 @@ impl SslChecker {
             .child(ui::info_rows(status_rows, cx));
 
         if !chain.chain_errors.is_empty() {
-            let mut errors = div().flex().flex_col().gap_0p5();
+            let mut errors = div().flex().flex_col().w_full().min_w_0().gap_0p5();
             for e in &chain.chain_errors {
-                errors = errors.child(div().text_size(px(12.)).child(format!("• {e}")));
+                errors = errors.child(div().min_w_0().text_size(px(12.)).child(format!("• {e}")));
             }
             status_card = status_card.child(
                 ui::rich_banner(t("链错误"), tone_color(Tone::Danger, cx), cx)
@@ -1114,6 +1114,8 @@ impl SslChecker {
         div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .gap_3()
             .child(status_card)
             .child(diagram_card)
@@ -1255,9 +1257,9 @@ impl SslChecker {
 
         // 节点验证错误
         if !node.validation_errors.is_empty() {
-            let mut errs = div().flex().flex_col().gap_0p5();
+            let mut errs = div().flex().flex_col().w_full().min_w_0().gap_0p5();
             for e in &node.validation_errors {
-                errs = errs.child(div().text_size(px(11.)).child(format!("• {e}")));
+                errs = errs.child(div().min_w_0().text_size(px(11.)).child(format!("• {e}")));
             }
             col = col.child(
                 ui::rich_banner(t("验证错误"), tone_color(Tone::Danger, cx), cx)
@@ -1402,7 +1404,13 @@ impl SslChecker {
             );
         }
 
-        div().flex().flex_col().gap_3().child(card)
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .child(card)
     }
 
     fn render_cipher(&self, cx: &mut Context<Self>) -> Div {
@@ -1424,7 +1432,7 @@ impl SslChecker {
             return ui::card(cx).child(ui::empty_hint(t("未获取到加密套件信息"), cx));
         }
 
-        let mut page = div().flex().flex_col().gap_3();
+        let mut page = div().flex().flex_col().w_full().min_w_0().gap_3();
 
         // 服务器加密套件顺序偏好
         if let Some(server_order) = info.server_cipher_order {
@@ -1647,7 +1655,7 @@ impl SslChecker {
             );
         }
 
-        let mut list = div().flex().flex_col().gap_3();
+        let mut list = div().flex().flex_col().w_full().min_w_0().gap_3();
         for v in vulns
             .iter()
             .filter(|v| self.severity_filter.matches(&v.severity))
@@ -1692,6 +1700,8 @@ impl SslChecker {
         div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .gap_3()
             .child(ui::hint_text(
                 &format!(
@@ -1716,6 +1726,8 @@ impl SslChecker {
             .flex()
             .flex_wrap()
             .items_center()
+            .w_full()
+            .min_w_0()
             .gap_2()
             .child(ui::badge(&v.severity, tone_color(sev_tone, cx)))
             .child(ui::badge(
@@ -1729,9 +1741,10 @@ impl SslChecker {
                 ))
             });
 
-        let mut title_col = div().flex().flex_col().gap_0p5();
+        let mut title_col = div().flex().flex_col().min_w_0().max_w_full().gap_0p5();
         title_col = title_col.child(
             div()
+                .min_w_0()
                 .text_size(px(13.))
                 .font_weight(FontWeight::MEDIUM)
                 .child(v.name.clone()),
@@ -1739,6 +1752,7 @@ impl SslChecker {
         if !v.cve_ids.is_empty() {
             title_col = title_col.child(
                 div()
+                    .min_w_0()
                     .text_size(px(11.))
                     .font_family("Menlo")
                     .text_color(theme.colors.muted_foreground)
@@ -1748,6 +1762,7 @@ impl SslChecker {
         if !v.affected_components.is_empty() {
             title_col = title_col.child(
                 div()
+                    .min_w_0()
                     .text_size(px(11.))
                     .text_color(theme.colors.muted_foreground)
                     .child(format!(
@@ -1760,9 +1775,12 @@ impl SslChecker {
         header = header.child(title_col);
 
         let mut card = ui::panel(cx)
+            .w_full()
             .child(header)
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(px(12.))
                     .text_color(theme.colors.foreground)
                     .child(v.description.clone()),
@@ -1775,6 +1793,8 @@ impl SslChecker {
                 div()
                     .flex()
                     .flex_col()
+                    .w_full()
+                    .min_w_0()
                     .gap_1()
                     .child(
                         div()
@@ -1784,6 +1804,8 @@ impl SslChecker {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(12.))
                             .text_color(theme.colors.muted_foreground)
                             .child(v.remediation.clone()),
@@ -1791,11 +1813,13 @@ impl SslChecker {
             );
 
         if !v.references.is_empty() {
-            let mut refs = div().flex().flex_col().gap_0p5();
+            let mut refs = div().flex().flex_col().w_full().min_w_0().gap_0p5();
             for r in &v.references {
                 // 链接仅展示为文本
                 refs = refs.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(11.))
                         .font_family("Menlo")
                         .text_color(theme.colors.link)
@@ -1806,6 +1830,8 @@ impl SslChecker {
                 div()
                     .flex()
                     .flex_col()
+                    .w_full()
+                    .min_w_0()
                     .gap_1()
                     .child(
                         div()
@@ -1830,7 +1856,7 @@ impl SslChecker {
             None => return ui::card(cx).child(ui::empty_hint(t("暂无安全评估信息"), cx)),
         };
 
-        let mut page = div().flex().flex_col().gap_3();
+        let mut page = div().flex().flex_col().w_full().min_w_0().gap_3();
 
         // 总分 + 四类分项（证书/协议/密钥交换/套件强度）+ 加权说明
         if let Some(score) = info.security_score {
@@ -1838,11 +1864,13 @@ impl SslChecker {
                 Some(rating) => format!("{} {} · {}", t("等级"), rating.grade, score_label(score)),
                 None => score_label(score).to_string(),
             };
-            let mut total = div().flex().flex_col().gap_2().py_2().child(ui::stat_tile(
-                &format!("{score}/100"),
-                &grade_label,
-                cx,
-            ));
+            let mut total = div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap_2()
+                .py_2()
+                .child(ui::stat_tile(&format!("{score}/100"), &grade_label, cx));
 
             if let Some(rating) = &info.ssl_labs_rating {
                 let mut cells = div().flex().flex_wrap().gap_2();
@@ -1910,7 +1938,7 @@ impl SslChecker {
                     graded.len()
                 )
             };
-            let mut rows = div().flex().flex_col();
+            let mut rows = div().flex().flex_col().min_w_0();
             for check in checks {
                 rows = rows.child(check_row(check, cx));
             }
@@ -1928,7 +1956,7 @@ impl SslChecker {
         // 等级封顶原因（applied_caps：finding → cap + reason）
         if let Some(rating) = &info.ssl_labs_rating {
             if !rating.applied_caps.is_empty() {
-                let mut caps = div().flex().flex_col().gap_2();
+                let mut caps = div().flex().flex_col().w_full().min_w_0().gap_2();
                 for cap in &rating.applied_caps {
                     caps = caps.child(
                         ui::rich_banner(
@@ -1941,6 +1969,8 @@ impl SslChecker {
                         .gap_0p5()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(11.))
                                 .text_color(cx.theme().colors.muted_foreground)
                                 .child(format!("{}{}", t("证据："), cap.reason)),
@@ -1961,7 +1991,7 @@ impl SslChecker {
         // 发现的安全问题
         if let Some(vulns) = &info.vulnerabilities {
             if !vulns.is_empty() {
-                let mut items = div().flex().flex_col().gap_2();
+                let mut items = div().flex().flex_col().w_full().min_w_0().gap_2();
                 for v in vulns {
                     items = items.child(ui::error_banner(v, cx));
                 }
@@ -1979,7 +2009,7 @@ impl SslChecker {
         // 安全配置建议
         if let Some(recs) = &info.recommendations {
             if !recs.is_empty() {
-                let mut items = div().flex().flex_col().gap_2();
+                let mut items = div().flex().flex_col().w_full().min_w_0().gap_2();
                 for r in recs {
                     items = items.child(ui::rich_banner(r, tone_color(Tone::Primary, cx), cx));
                 }
