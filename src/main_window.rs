@@ -10,26 +10,40 @@
 //! 关闭按钮按 close_to_tray 配置隐藏到托盘；失焦不自动隐藏。
 
 use crate::{components::ui, tool_window::ToolWindow, windows};
-use devtools::config::ThemeMode;
+use devtools::config::{
+    clamp_sidebar_width, ThemeMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+};
 use devtools::i18n::{self, t, Language};
 use devtools::registry::{self, ToolDefinition};
 use gpui::{
-    div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, Render, SharedString, Window,
+    div, prelude::*, px, App, Axis, Context, CursorStyle, Div, DragMoveEvent, Empty, Entity,
+    FocusHandle, Focusable, FontWeight, IntoElement, MouseButton, Render, SharedString, Window,
 };
 use gpui_component::{
     button::ButtonVariants as _,
     input::{Input, InputEvent, InputState},
-    ActiveTheme as _, Icon, Sizable as _,
+    resizable::resize_handle,
+    ActiveTheme as _, Icon, InteractiveElementExt as _, Sizable as _,
 };
 // 完整 Lucide 图标目录在 gpui-kit-assets（gpui_component::IconName 仅含组件子集）；
 // 其 IconName 实现 IconNamed，可直接用于 Icon::new / Button::icon
 use gpui_kit_assets::IconName;
 
-/// 侧栏宽度（逻辑像素）
-const SIDEBAR_WIDTH: f32 = 232.;
+/// 右侧内容区最小保护宽度（逻辑像素：防止侧栏拖太宽挤扁工具页）
+const CONTENT_MIN_WIDTH: f32 = 480.;
 /// 导航行高
 const NAV_ROW_HEIGHT: f32 = 34.;
+
+/// 侧栏分隔线拖拽负载（空视图，仅用于 GPUI 区分拖拽事件类型）。
+#[derive(Clone)]
+struct ResizeSidebar;
+
+impl Render for ResizeSidebar {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 pub struct MainWindow {
     input: Entity<InputState>,
     input_focus: FocusHandle,
@@ -43,6 +57,10 @@ pub struct MainWindow {
     pending_tool: Option<&'static ToolDefinition>,
     /// 右侧内容区（选中工具后创建）
     content: Option<Entity<ToolWindow>>,
+    /// 左侧菜单栏当前宽度（逻辑像素；支持拖动分隔线调整并持久化）
+    sidebar_width: f32,
+    /// 是否正处于分隔线拖动中（结束后统一持久化，避免拖拽中高频写盘）
+    resizing_sidebar: bool,
     /// 上次渲染语言：语言切换是原地刷新（窗口不销毁），render 时检测
     /// 变化以更新烘焙进 InputState 的搜索框占位符（唯一非 render 现算文案）
     rendered_lang: Language,
@@ -92,7 +110,70 @@ impl MainWindow {
             selected_tool: None,
             pending_tool: None,
             content: None,
+            sidebar_width: crate::config_state::get(cx).effective_sidebar_width(),
+            resizing_sidebar: false,
             rendered_lang: i18n::current_language(),
+        }
+    }
+
+    /// 按当前窗口总宽度计算侧栏允许的最大宽度，确保右侧内容区保留最小可用空间。
+    fn max_sidebar_width(container_width: f32) -> f32 {
+        if container_width <= 0. {
+            return SIDEBAR_MAX_WIDTH;
+        }
+        SIDEBAR_MAX_WIDTH.min((container_width - CONTENT_MIN_WIDTH).max(SIDEBAR_MIN_WIDTH))
+    }
+
+    /// 处理分隔线拖动：实时更新侧栏宽度并保持左右调整光标。
+    fn on_sidebar_drag_move(
+        &mut self,
+        ev: &DragMoveEvent<ResizeSidebar>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.resizing_sidebar {
+            self.resizing_sidebar = true;
+            cx.set_active_drag_cursor_style(CursorStyle::ResizeLeftRight, window);
+        }
+        let container_width: f32 = ev.bounds.size.width.into();
+        let container_left: f32 = ev.bounds.left().into();
+        let pointer_x: f32 = ev.event.position.x.into();
+        let max_width = Self::max_sidebar_width(container_width);
+        let next_width = clamp_sidebar_width((pointer_x - container_left).min(max_width));
+        if (next_width - self.sidebar_width).abs() > f32::EPSILON {
+            self.sidebar_width = next_width;
+            cx.notify();
+        }
+    }
+
+    /// 结束分隔线拖动并将宽度持久化到配置。
+    fn finish_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        if !self.resizing_sidebar {
+            return;
+        }
+        self.resizing_sidebar = false;
+        self.persist_sidebar_width(cx);
+    }
+
+    /// 双击分隔线恢复默认宽度并持久化。
+    fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
+        self.resizing_sidebar = false;
+        if (self.sidebar_width - SIDEBAR_DEFAULT_WIDTH).abs() > f32::EPSILON {
+            self.sidebar_width = SIDEBAR_DEFAULT_WIDTH;
+            self.persist_sidebar_width(cx);
+            cx.notify();
+        }
+    }
+
+    /// 将当前侧栏宽度写入应用配置（恢复默认时清空字段保持配置简洁；无变化则跳过写盘）。
+    fn persist_sidebar_width(&self, cx: &mut Context<Self>) {
+        let target = if (self.sidebar_width - SIDEBAR_DEFAULT_WIDTH).abs() <= f32::EPSILON {
+            None
+        } else {
+            Some(self.sidebar_width)
+        };
+        if crate::config_state::get(cx).sidebar_width != target {
+            crate::config_state::update(cx, |cfg| cfg.sidebar_width = target);
         }
     }
 
@@ -181,8 +262,9 @@ impl MainWindow {
             })
             .child(
                 // 选中态只留底色 + 字重两种表达（原竖条指示冗余，已移除）
-                div().flex().items_center().min_w_0().child(
+                div().flex_1().flex().items_center().min_w_0().child(
                     div()
+                        .min_w_0()
                         .text_size(px(13.))
                         .font_weight(if selected {
                             FontWeight::MEDIUM
@@ -192,10 +274,19 @@ impl MainWindow {
                         .text_color(text_color)
                         .overflow_hidden()
                         .text_ellipsis()
+                        .whitespace_nowrap()
                         .child(label),
                 ),
             )
-            .children(note.map(|note| div().text_size(px(11.)).text_color(note_color).child(note)))
+            .children(note.map(|note| {
+                div()
+                    .flex_shrink_0()
+                    .ml_2()
+                    .text_size(px(11.))
+                    .text_color(note_color)
+                    .whitespace_nowrap()
+                    .child(note)
+            }))
     }
 
     /// 分类小标题（图标 + 名称；左缩进与工具行文本对齐）。
@@ -215,9 +306,17 @@ impl MainWindow {
             .child(
                 Icon::new(Self::category_icon(category.id))
                     .xsmall()
+                    .flex_shrink_0()
                     .text_color(theme.colors.muted_foreground),
             )
-            .child(t(category.name))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(t(category.name)),
+            )
     }
 
     /// 侧栏工具列表（搜索态扁平结果 / 默认按分类分组）。
@@ -318,6 +417,10 @@ impl MainWindow {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
                     .text_size(px(11.))
                     .text_color(theme.colors.muted_foreground)
                     .text_right()
@@ -552,19 +655,33 @@ impl Render for MainWindow {
             });
         }
 
+        // 拖拽兜底收尾：若拖拽被窗口外移出/取消等路径终止而未触发 mouse_up，
+        // 在下一次重绘时自动落盘并清理状态
+        if self.resizing_sidebar && !cx.has_active_drag() {
+            self.finish_sidebar_resize(cx);
+        }
+
         // 消费待切换工具：创建工具页视图（需要 window，放这里统一处理）
         if let Some(tool) = self.pending_tool.take() {
             self.selected_tool = Some(tool);
             self.content = Some(cx.new(|cx| ToolWindow::new(tool, window, cx)));
         }
 
+        // 动态保护渲染宽度：窗口缩窄时保证右侧内容区至少保留 CONTENT_MIN_WIDTH，
+        // 同时不覆盖用户保存的偏好宽度，窗口拉大后可自然恢复
+        let viewport_width: f32 = window.viewport_size().width.into();
+        let effective_sidebar_width = self
+            .sidebar_width
+            .min(Self::max_sidebar_width(viewport_width));
+
         // 左侧导航栏（搜索框 / 工具列表 / 底部操作区）
-        // 无右边框：sidebar 底色与内容区底色（background）自然分层
         let sidebar = div()
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(effective_sidebar_width))
+            .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
+            .overflow_hidden()
             .bg(theme.colors.sidebar)
             // 搜索框：styled Input（前缀搜索图标 + 非空时显示清空按钮）
             .child(
@@ -589,26 +706,57 @@ impl Render for MainWindow {
             )
             .child(self.sidebar_footer(cx));
 
-        // 右侧内容区
-        let content = match &self.content {
+        // 右侧内容区主体
+        let content_body = match &self.content {
             Some(tool_view) => div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
+                .size_full()
                 .overflow_hidden()
                 .child(tool_view.clone().into_any_element()),
-            None => div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(self.welcome_page(cx)),
+            None => div().size_full().child(self.welcome_page(cx)),
         };
 
+        // 右侧内容区容器：外层不设 overflow_hidden，保证挂在左边缘的
+        // resize_handle（横跨边界左右各 4px 热区 + 悬浮药丸指示器）不被裁切
+        let content = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(content_body)
+            .child(
+                resize_handle("sidebar-resize-handle", Axis::Horizontal)
+                    .on_drag(ResizeSidebar, |drag, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| drag.clone())
+                    })
+                    .on_double_click(cx.listener(|this, _, _window, cx| {
+                        this.reset_sidebar_width(cx);
+                    })),
+            );
+
         div()
+            .id("main-window")
             .flex()
             .size_full()
             .bg(theme.colors.background)
             .text_color(theme.colors.foreground)
+            .on_drag_move(
+                cx.listener(|this, ev: &DragMoveEvent<ResizeSidebar>, window, cx| {
+                    this.on_sidebar_drag_move(ev, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.finish_sidebar_resize(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.finish_sidebar_resize(cx);
+                }),
+            )
             .child(sidebar)
             .child(content)
     }

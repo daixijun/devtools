@@ -47,6 +47,21 @@ fn default_language() -> String {
     "system".to_string()
 }
 
+/// 侧栏默认宽度（逻辑像素）
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 232.;
+/// 侧栏最小宽度（逻辑像素：保证搜索框与底部操作区完整可用）
+pub const SIDEBAR_MIN_WIDTH: f32 = 180.;
+/// 侧栏最大宽度（逻辑像素）
+pub const SIDEBAR_MAX_WIDTH: f32 = 420.;
+
+/// 将侧栏宽度约束在合法范围内并取整（非有限值回退默认宽度）。
+pub fn clamp_sidebar_width(width: f32) -> f32 {
+    if !width.is_finite() {
+        return SIDEBAR_DEFAULT_WIDTH;
+    }
+    width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH).round()
+}
+
 /// 应用配置。字段新增必须带 `#[serde(default)]` 以保持与历史版本配置文件双向兼容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -62,6 +77,8 @@ pub struct AppConfig {
     pub language: String, // "system" | "zh-CN" | "en"（语义见 i18n::Language）
     #[serde(default)]
     pub auto_update: bool, // 启动时自动检查并下载更新（完成后提示确认重启；默认关闭，仅手动触发）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<f32>, // 左侧导航栏宽度（逻辑像素；None = 默认 232px）
     #[serde(default)]
     pub hotkey: HotKeyConfig,
 }
@@ -75,6 +92,7 @@ impl Default for AppConfig {
             theme: ThemeMode::default(),
             language: default_language(),
             auto_update: false,
+            sidebar_width: None,
             hotkey: HotKeyConfig::default(),
         }
     }
@@ -119,6 +137,13 @@ impl AppConfig {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs::write(path, content)
     }
+
+    /// 获取合法范围约束后的侧栏宽度（未配置或非法值回退默认宽度）。
+    pub fn effective_sidebar_width(&self) -> f32 {
+        self.sidebar_width
+            .map(clamp_sidebar_width)
+            .unwrap_or(SIDEBAR_DEFAULT_WIDTH)
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +157,8 @@ mod tests {
         let config: AppConfig = serde_json::from_str(old_json).unwrap();
         assert!(config.tray_enabled);
         assert_eq!(config.theme, ThemeMode::System);
+        assert_eq!(config.sidebar_width, None);
+        assert_eq!(config.effective_sidebar_width(), SIDEBAR_DEFAULT_WIDTH);
         // 缺省字段按当前平台的默认值补齐（修饰键 macOS 为 option、其余平台 alt）
         assert_eq!(config.hotkey, HotKeyConfig::default());
     }
@@ -151,11 +178,30 @@ mod tests {
         let config = AppConfig {
             theme: ThemeMode::Dark,
             language: "en".to_string(),
+            sidebar_width: Some(280.),
             ..Default::default()
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("\"theme\":\"dark\""));
         assert!(json.contains("\"language\":\"en\""));
+        assert!(json.contains("\"sidebar_width\":280.0"));
+    }
+
+    #[test]
+    fn test_sidebar_width_clamp_and_effective() {
+        assert_eq!(clamp_sidebar_width(120.), SIDEBAR_MIN_WIDTH);
+        assert_eq!(clamp_sidebar_width(600.), SIDEBAR_MAX_WIDTH);
+        assert_eq!(clamp_sidebar_width(260.4), 260.);
+        assert_eq!(clamp_sidebar_width(260.6), 261.);
+        assert_eq!(clamp_sidebar_width(f32::NAN), SIDEBAR_DEFAULT_WIDTH);
+        assert_eq!(clamp_sidebar_width(f32::INFINITY), SIDEBAR_DEFAULT_WIDTH);
+
+        let mut config = AppConfig::default();
+        assert_eq!(config.effective_sidebar_width(), SIDEBAR_DEFAULT_WIDTH);
+        config.sidebar_width = Some(50.);
+        assert_eq!(config.effective_sidebar_width(), SIDEBAR_MIN_WIDTH);
+        config.sidebar_width = Some(999.);
+        assert_eq!(config.effective_sidebar_width(), SIDEBAR_MAX_WIDTH);
     }
 
     #[test]
