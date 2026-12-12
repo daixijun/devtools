@@ -32,7 +32,7 @@ A cross-platform developer toolbox built with **pure Rust + GPUI** (native GPU-r
 | **Certificates** (6) | Certificate viewer · CSR viewer · CSR generator · PEM → PFX · PFX → PEM · Online SSL checker |
 | **Network** (4) | Subnet calculator · IP info · DNS resolver · Whois lookup |
 | **Data Format** (5) | JSON formatter · Format converter (JSON/YAML/TOML) · JSON → Go struct · SQL → Go struct · SQL → Go Ent ORM |
-| **Media** (4) | Image converter · Image previewer · Image compressor · Video converter (system FFmpeg) |
+| **Media** (4) | Image converter (incl. cross-platform pure-Rust HEIC decode & lossy WebP) · Image previewer · Image compressor · Video converter (system or one-click managed FFmpeg) |
 | **Developer** (1) | Regex tester |
 | **Time** (1) | Timestamp converter |
 
@@ -40,7 +40,7 @@ Each tool's usage is documented (in Chinese) in [docs/tools.md](docs/tools.md).
 
 ## 🚀 Getting Started
 
-**Prerequisites**: Rust (2021 edition). macOS 12+ additionally needs the Apple Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`, required by gpui's Metal shaders) and libheif (`brew install libheif`). Linux needs the GPUI stack: `libgtk-3-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig1-dev` (Debian/Ubuntu). The video converter shells out to system FFmpeg when used.
+**Prerequisites**: Rust (2021 edition). macOS 12+ additionally needs the Apple Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`, required by gpui's Metal shaders). Linux needs the GPUI stack: `libgtk-3-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig1-dev` (Debian/Ubuntu). The video converter uses system FFmpeg when present, or offers a one-click in-app download of a managed FFmpeg binary.
 
 ```bash
 # run in development (watch mode: auto recompile-restart on file save;

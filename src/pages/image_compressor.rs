@@ -738,7 +738,10 @@ impl ImageCompressor {
                                     .flex_col()
                                     .gap_1()
                                     .child(Select::new(&self.output_sel).disabled(converting))
-                                    .child(ui::hint_text(t("WebP 仅支持无损编码"), cx)),
+                                    .child(ui::hint_text(
+                                        t("WebP 支持无损优化与有损质量压缩"),
+                                        cx,
+                                    )),
                                 cx,
                             ),
                         ),

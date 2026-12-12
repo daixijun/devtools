@@ -1,7 +1,7 @@
 # CI：lint（fmt + clippy，macOS 单点）+ 三平台 clippy/test 矩阵。
 #
 # 平台差异依赖安装：
-# - macOS：libheif（libheif-sys 走 pkg-config，HEIF 解码仅 macOS 编译）
+# - macOS：无额外 Homebrew 系统依赖（HEIF 已改由纯 Rust heic-decoder 解码）
 # - Linux：gpui 渲染栈（wayland/xkbcommon/vulkan/fontconfig）+ GTK3（rfd 文件对话框）
 # - Windows：无需系统依赖；openssl vendored 关汇编（免 NASM）
 name: CI
@@ -27,9 +27,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-
-      - name: 安装系统依赖（libheif）
-        run: brew install libheif
 
       - uses: Swatinem/rust-cache@v2
 
@@ -60,10 +57,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-
-      - name: 安装系统依赖（macOS libheif）
-        if: matrix.os == 'macos-15'
-        run: brew install libheif
 
       - name: 安装系统依赖（Linux gpui/rfd 栈）
         if: matrix.os == 'ubuntu-24.04'

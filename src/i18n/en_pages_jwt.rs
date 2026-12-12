@@ -125,12 +125,16 @@ pub const EN_PAGES_JWT: &[(&str, &str)] = &[
     ("非贪婪模式 (U)", "Non-greedy (U)"),
     ("Unicode 支持", "Unicode support"),
     (
+        "纯 Rust 兼容实现；支持环视与反向引用，始终按 Unicode 处理，不含 PCRE2 控制动词",
+        "Pure-Rust compatible; lookaround & backreferences, always Unicode (no PCRE2 control verbs)",
+    ),
+    (
         "近似仿真；始终按 Unicode 处理",
         "Approximation; always treats input as Unicode",
     ),
     (
-        "近似仿真；始终按 Unicode 处理；不支持非贪婪 (U) 标志",
-        "Approximation; always Unicode; does not support the non-greedy (U) flag",
+        "支持环视与反向引用；始终按 Unicode 处理；不支持非贪婪 (U) 标志",
+        "Supports lookaround & backreferences; always Unicode; no non-greedy (U) flag",
     ),
     ("正则引擎", "Regex engine"),
     ("操作模式", "Operation mode"),

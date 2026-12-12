@@ -15,8 +15,8 @@
 //! - 本地文件：以 `Resource::Path` 交给 gpui 内置 loader 渲染；元信息在后台
 //!   用 image crate 解码一次（读取尺寸/格式/字节数，供信息面板与保存）。
 //!   image 特性为 `default-formats`，全格式解码/编码可用。
-//! - webp/gif 保存重编码：image crate 的 webp 编码器仅支持无损、gif 无质量
-//!   参数，质量选项实际仅对 jpeg 生效。
+//! - webp/gif 保存重编码：webp 经纯 Rust `image-webp` 支持有损质量编码；
+//!   gif 无质量参数，质量选项对 jpeg 与 webp 生效。
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -805,15 +805,10 @@ fn save_image_job(bytes: Arc<Vec<u8>>, format: &str, quality: u32, filename: &st
                 image::ExtendedColorType::Rgba8,
             )
             .map_err(|e| e.to_string()),
-        // webp：image crate 仅提供无损编码器，质量参数被忽略
-        "webp" => image::codecs::webp::WebPEncoder::new_lossless(&mut buf)
-            .write_image(
-                &img.to_rgba8(),
-                img.width(),
-                img.height(),
-                image::ExtendedColorType::Rgba8,
-            )
-            .map_err(|e| e.to_string()),
+        // webp：经纯 Rust image-webp 按用户质量参数做有损编码
+        "webp" => {
+            devtools::utils::image::encode_webp(&img, Some(quality.clamp(1, 100) as u8), &mut buf)
+        }
         _ => img
             .write_to(&mut buf, image::ImageFormat::Png)
             .map_err(|e| e.to_string()),

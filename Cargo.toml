@@ -54,12 +54,19 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 hex = "0.4"
 image = { version = "0.25", features = ["default-formats"] }
+# 纯 Rust WebP 编码器（v0.2.5 起支持有损 VP8 与无损 VP8L 编码，零 C 依赖）
+image-webp = "0.2.5"
+# 纯 Rust HEIF/HEIC 静态图解码器（三平台通用，无 unsafe、无 C/libheif 依赖）
+heic-decoder = "0.1"
 oxipng = { version = "10", default-features = false, features = ["zopfli", "parallel"] }
 imagequant = "4"
 png = "0.18"
 nom-exif = { version = "2.5", features = ["async"] }
+# 纯 Rust zip 解压（miniz_oxide deflate，无 C 依赖）：Windows 自更新与三平台托管 FFmpeg 下载共用
+zip = { version = "9", default-features = false, features = ["deflate"] }
 regex = "1.10"
-pcre2 = "0.2"
+# 纯 Rust 回溯正则引擎（支持环视、反向引用与回溯上限，与 syntect 复用同版本，替代 C 库 pcre2）
+fancy-regex = "0.16"
 # RustCrypto 族：共用 digest 0.11 / cipher 0.5 基座，major 必须整体同升
 # （只升个别 crate 会变成两套 Digest trait 并存，编译失败）
 sha1 = "0.11"
@@ -100,9 +107,6 @@ windows-sys = { version = "0.60", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 winreg = "0.55"
-# 应用内自更新：解压 zip 安装包。关默认特性剔除 bzip2/zstd/lzma 等 C 依赖，
-# 仅保留 deflate（deflate 走 flate2 rust 后端 miniz_oxide，纯 Rust）
-zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # 托盘与菜单：tray-icon 的 Linux 后端（muda）依赖 GTK 事件循环，与 gpui Linux
 # 自主事件循环不兼容（且 Wayland 无标准托盘协议）——托盘仅在 macOS/Windows 编译。
@@ -111,11 +115,9 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = "0.28"
 
-# macOS：Metal 渲染后端（font-kit 字体栅格化）+ libheif 解码（HEIF 属 Apple
-# 生态格式；其他平台无此能力，输入 HEIF 报不支持）
+# macOS：Metal 渲染后端（font-kit 字体栅格化）+ 窗口显隐 objc2
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit"] }
-libheif-sys = { version = "5.0.0", features = ["v1_20"] }
 objc2 = "0.6"
 
 # Windows：exe 资源嵌入（应用图标，见 build.rs 与 assets/devtools.rc）

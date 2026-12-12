@@ -217,7 +217,7 @@ JSON / YAML / TOML 互转：输入与输出格式独立选择，输入与输出�
 
 多选文件或选文件夹批量转换，由业务层处理。
 
-- **目标格式**：JPG/JPEG/PNG/GIF/BMP/TIFF/WebP/ICO/HEIC；源格式可 auto 自动检测；
+- **源格式**：JPG/JPEG/PNG/GIF/BMP/TIFF/WebP/ICO/HEIC/HEIF（全平台纯 Rust 解码），可 auto 自动检测；**目标格式**：JPG/JPEG/PNG/GIF/BMP/TIFF/WebP/ICO；
 - **选项**：质量（默认 85）、尺寸调整（按宽/按高/按宽高）、移除 EXIF、转换后删除源文件、自定义输出目录；
 - 文件列表悬停 EXIF 单元格可查看拍摄信息（相机型号、曝光、ISO、焦距等）；逐文件显示进度与状态。
 
@@ -230,7 +230,7 @@ JSON / YAML / TOML 互转：输入与输出格式独立选择，输入与输出�
 
 ### 视频格式转换
 
-调用系统 FFmpeg（**需本机安装**：`brew install ffmpeg`）。启动时自动检测，未安装时禁止选择文件并给出安装引导。
+优先复用系统 PATH 中的 FFmpeg；未检测到时支持在页面内一键下载应用托管版 FFmpeg（带 SHA-256 校验）或手动安装后点击「重新检测」。
 
 - **目标格式**：MP4/MOV/AVI/MKV/WMV/FLV/WebM/M4V/3GP/MPEG；源格式可 auto；
 - 多选文件或选文件夹批量；可删除源文件、自定义输出目录；

@@ -108,7 +108,7 @@ pub const EN_PAGES_IMAGE: &[(&str, &str)] = &[
     ("PNG 由 oxipng 真无损优化(对已优化的 PNG 效果有限); JPEG 以最高质量重编码(近似无损)", "PNG: true lossless optimization via oxipng (limited effect on already-optimized PNG); JPEG: re-encoded at highest quality (near-lossless)"),
     ("PNG 走色彩量化(视觉无损, 类 TinyPNG); JPEG/WebP 通过降低质量换取更小体积", "PNG: color quantization (visually lossless, TinyPNG-like); JPEG/WebP: trade quality for smaller size"),
     ("输出格式", "Output format"),
-    ("WebP 仅支持无损编码", "WebP supports lossless encoding only"),
+    ("WebP 支持无损优化与有损质量压缩", "WebP supports both lossless and lossy quality compression"),
     ("质量越低文件越小(PNG 为色彩数, JPEG/WebP 为编码质量), 建议 70-90", "Lower quality means smaller files (PNG: color count, JPEG/WebP: encoding quality); 70-90 recommended"),
     ("PNG 无损优化级别", "PNG lossless optimization level"),
     ("级别越高压缩率越好, 但耗时增加", "Higher level means better compression but takes longer"),

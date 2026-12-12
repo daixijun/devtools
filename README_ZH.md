@@ -32,7 +32,7 @@
 | **证书工具**（6） | 证书查看器 · CSR 查看 · CSR 生成 · PEM 转 PFX · PFX 转 PEM · 在线 SSL 检测 |
 | **网络工具**（4） | 子网掩码计算器 · IP 地址信息查询 · DNS 解析工具 · 域名 Whois 查询 |
 | **数据格式转换**（5） | JSON 格式化 · 格式转换器（JSON/YAML/TOML）· JSON 转 Go 结构体 · SQL 转 Go 结构体 · SQL 转 Go Ent ORM |
-| **媒体格式转换**（4） | 图片格式转换 · 图片预览器 · 图片压缩工具 · 视频格式转换（调用系统 FFmpeg） |
+| **媒体格式转换**（4） | 图片格式转换（含全平台纯 Rust HEIC 解码与 WebP 有损编码）· 图片预览器 · 图片压缩工具 · 视频格式转换（支持系统 FFmpeg 或应用内一键下载管理） |
 | **开发工具**（1） | 正则表达式测试器 |
 | **时间工具**（1） | 时间戳转换 |
 
@@ -40,7 +40,7 @@
 
 ## 🚀 快速开始
 
-**环境要求**：Rust（2021 edition）。macOS 12+ 另需 Apple Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`，gpui 的 Metal 着色器依赖）与 libheif（`brew install libheif`）。Linux 需要 GPUI 渲染栈：`libgtk-3-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig1-dev`（Debian/Ubuntu）。视频转换工具使用时需系统安装 FFmpeg。
+**环境要求**：Rust（2021 edition）。macOS 12+ 另需 Apple Metal Toolchain（`xcodebuild -downloadComponent MetalToolchain`，gpui 的 Metal 着色器依赖）。Linux 需要 GPUI 渲染栈：`libgtk-3-dev libxkbcommon-dev libwayland-dev libvulkan-dev libfontconfig1-dev`（Debian/Ubuntu）。视频转换工具优先使用系统 FFmpeg，未安装时可在页面内一键下载托管版 FFmpeg。
 
 ```bash
 # 开发运行（watch 模式：运行中保存文件自动重启；退出应用即结束 watch）

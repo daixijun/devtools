@@ -1,13 +1,14 @@
 //! 正则表达式测试/替换逻辑。
 //!
-//! 五个引擎中 `rust` 用 regex crate、`pcre` 用 PCRE2；`re2` / `golang` /
-//! `javascript` 是基于 Rust regex 的近似仿真（仅覆盖常用语法）。三条入口
-//! `validate_regex` / `test_regex` / `replace_regex` 共用同一套引擎编译函数，
-//! 保证「校验通过 = 测试/替换能编译」以及 flags 语义在测试与替换间一致。
+//! 五个引擎全部纯 Rust 实现（零 C 依赖）：`rust` / `re2` / `golang` 基于
+//! `regex` crate，`pcre` / `javascript` 基于 `fancy-regex`（支持前后行环视、
+//! 反向引用、原子组与回溯上限防护）。三条入口 `validate_regex` /
+//! `test_regex` / `replace_regex` 共用同一套引擎编译函数，保证「校验通过 =
+//! 测试/替换能编译」以及 flags 语义在测试与替换间一致。
 
 use std::collections::HashMap;
 
-use pcre2::bytes::RegexBuilder as Pcre2RegexBuilder;
+use fancy_regex::RegexBuilder as FancyRegexBuilder;
 use serde::{Deserialize, Serialize};
 
 /// 单次「测试匹配」最多返回的匹配数。空匹配模式（如 `a*`）在长文本上会产生
@@ -67,7 +68,7 @@ pub struct RegexMatch {
 pub struct RegexTestResult {
     pub is_valid: bool,
     /// `is_valid == false` 时区分错误来源：true = 模式语法错误，
-    /// false = 模式合法但匹配过程失败（如 PCRE2 回溯超出限制）。
+    /// false = 模式合法但匹配过程失败（如回溯超出限制）。
     pub syntax_error: bool,
     pub error_message: Option<String>,
     pub matches: Vec<RegexMatch>,
@@ -86,10 +87,10 @@ pub struct RegexReplaceResult {
     pub replacement_count: usize,
 }
 
-/// Unicode 开关是否对该引擎生效。RE2 / Golang 始终按 UTF-8 处理、
-/// JavaScript 也没有字节模式，因此这三个引擎不暴露该开关。
+/// Unicode 开关是否对该引擎生效。RE2 / Golang / JavaScript 均按 UTF-8/Unicode 处理，
+/// PCRE 使用的纯 Rust `fancy-regex` 同样不支持非 Unicode 模式（`(?-u)`），因此仅 Rust 暴露该开关。
 pub fn engine_supports_unicode(engine: &str) -> bool {
-    matches!(engine, "rust" | "pcre")
+    matches!(engine, "rust")
 }
 
 /// 非贪婪（U）开关是否对该引擎生效。JavaScript 没有 U 标志。
@@ -132,8 +133,8 @@ fn build_rust_regex(pattern: &str, flags: &RegexFlags) -> Result<regex::Regex, r
     regex::Regex::new(&regex_pattern)
 }
 
-/// RE2 / Golang / JavaScript 的近似实现：按目标引擎支持的标志拼内联标志。
-/// `unicode` 不参与（三者都按 Unicode 处理），非贪婪由调用方决定是否支持。
+/// RE2 / Golang 的近似实现：按目标引擎支持的标志拼内联标志。
+/// `unicode` 不参与（均按 Unicode 处理），非贪婪由调用方决定是否支持。
 fn build_emulated_regex(
     pattern: &str,
     flags: &RegexFlags,
@@ -170,52 +171,44 @@ fn build_golang_regex(pattern: &str, flags: &RegexFlags) -> Result<regex::Regex,
     build_emulated_regex(pattern, flags, true)
 }
 
-fn build_javascript_regex(pattern: &str, flags: &RegexFlags) -> Result<regex::Regex, regex::Error> {
-    // JavaScript 支持 i/m/s，没有非贪婪标志 U。
-    build_emulated_regex(pattern, flags, false)
+/// `fancy-regex` 回溯引擎编译（供 `pcre` 与 `javascript` 共用，支持环视与反向引用，始终按 Unicode 处理）。
+fn build_fancy_regex(
+    pattern: &str,
+    flags: &RegexFlags,
+    include_swap_greed: bool,
+) -> Result<fancy_regex::Regex, Box<fancy_regex::Error>> {
+    let effective_pattern = if include_swap_greed && flags.swap_greed {
+        format!("(?U){pattern}")
+    } else {
+        pattern.to_string()
+    };
+
+    let mut builder = FancyRegexBuilder::new(&effective_pattern);
+    builder
+        .case_insensitive(flags.case_insensitive)
+        .multi_line(flags.multiline)
+        .dot_matches_new_line(flags.dot_matches_new_line)
+        .unicode_mode(true);
+    builder.build().map_err(Box::new)
 }
 
 fn build_pcre_regex(
     pattern: &str,
     flags: &RegexFlags,
-) -> Result<pcre2::bytes::Regex, pcre2::Error> {
-    let mut builder = Pcre2RegexBuilder::new();
-    builder
-        .caseless(flags.case_insensitive)
-        .multi_line(flags.multiline)
-        .dotall(flags.dot_matches_new_line)
-        // PCRE2 默认按非 UTF 编码编译（`.` 等按单字节匹配中文会产生碎片，
-        // 替换时还可能在多字节字符内部 panic）。显式跟随开关，
-        // ucp 让 \w \d 等具备 Unicode 语义，与 Rust 引擎的行为一致。
-        .utf(flags.unicode)
-        .ucp(flags.unicode);
-
-    if flags.swap_greed {
-        builder.build(&with_pcre_ungreedy(pattern))
-    } else {
-        builder.build(pattern)
-    }
+) -> Result<fancy_regex::Regex, Box<fancy_regex::Error>> {
+    // PCRE 兼容模式：支持 i/m/s/U、前后行断言、反向引用、原子组与回溯上限，始终按 Unicode 处理。
+    build_fancy_regex(pattern, flags, true)
 }
 
-/// 把 `(?U)` 插到模式最前；`(*UTF)` / `(*UCP)` 等起始项必须保持在最前面，
-/// 需要插在它们之后。
-fn with_pcre_ungreedy(pattern: &str) -> String {
-    let mut start = 0usize;
-    while pattern[start..].starts_with("(*") {
-        let Some(end) = pattern[start..].find(')') else {
-            break;
-        };
-        start += end + 1;
-    }
-
-    let mut out = String::with_capacity(pattern.len() + 4);
-    out.push_str(&pattern[..start]);
-    out.push_str("(?U)");
-    out.push_str(&pattern[start..]);
-    out
+fn build_javascript_regex(
+    pattern: &str,
+    flags: &RegexFlags,
+) -> Result<fancy_regex::Regex, Box<fancy_regex::Error>> {
+    // JavaScript 支持 i/m/s、环视与反向引用，始终按 Unicode 处理且没有 U 标志。
+    build_fancy_regex(pattern, flags, false)
 }
 
-/// 收集 regex crate 引擎（rust/re2/golang/javascript）的全部匹配，
+/// 收集 regex crate 引擎（rust/re2/golang）的全部匹配，
 /// 最多 `limit` 条；返回 `(matches, truncated)`。
 fn collect_rust_matches(re: &regex::Regex, text: &str, limit: usize) -> (Vec<RegexMatch>, bool) {
     let names: Vec<String> = re.capture_names().flatten().map(str::to_string).collect();
@@ -254,56 +247,42 @@ fn collect_rust_matches(re: &regex::Regex, text: &str, limit: usize) -> (Vec<Reg
     (matches, truncated)
 }
 
-/// 收集 PCRE2 引擎的匹配，最多 `limit` 条；迭代器错误显式上报。
-fn collect_pcre_matches(
-    re: &pcre2::bytes::Regex,
-    text: &[u8],
+/// 收集 fancy-regex 引擎（pcre/javascript）的全部匹配，最多 `limit` 条；
+/// 运行期错误（如回溯超限）显式上报。
+fn collect_fancy_matches(
+    re: &fancy_regex::Regex,
+    text: &str,
     limit: usize,
 ) -> Result<(Vec<RegexMatch>, bool), String> {
-    let names: Vec<String> = re
-        .capture_names()
-        .iter()
-        .flatten()
-        .map(|name| name.to_string())
-        .collect();
+    let names: Vec<String> = re.capture_names().flatten().map(str::to_string).collect();
     let mut matches = Vec::new();
     let mut truncated = false;
-    let mut iter = re.captures_iter(text);
 
-    loop {
-        let Some(next) = iter.next() else {
-            break;
-        };
+    for next in re.captures_iter(text) {
         if matches.len() >= limit {
             truncated = true;
             break;
         }
 
         let captures =
-            next.map_err(|e| format!("正则匹配失败: {}（常见原因：回溯超出 PCRE2 匹配限制）", e))?;
+            next.map_err(|e| format!("正则匹配失败: {}（常见原因：回溯超出匹配限制）", e))?;
 
         let whole = captures.get(0).expect("captures 的第 0 组总是存在");
         let mut groups = Vec::with_capacity(captures.len().saturating_sub(1));
         for i in 1..captures.len() {
-            groups.push(
-                captures
-                    .get(i)
-                    .map(|g| String::from_utf8_lossy(g.as_bytes()).to_string()),
-            );
+            groups.push(captures.get(i).map(|g| g.as_str().to_string()));
         }
 
         let mut named_groups = HashMap::with_capacity(names.len());
         for name in &names {
             named_groups.insert(
                 name.clone(),
-                captures
-                    .name(name)
-                    .map(|g| String::from_utf8_lossy(g.as_bytes()).to_string()),
+                captures.name(name).map(|g| g.as_str().to_string()),
             );
         }
 
         matches.push(RegexMatch {
-            full_match: String::from_utf8_lossy(whole.as_bytes()).to_string(),
+            full_match: whole.as_str().to_string(),
             start: whole.start(),
             end: whole.end(),
             groups,
@@ -418,6 +397,20 @@ fn run_emulated_test(
     }
 }
 
+fn run_fancy_test(
+    compiled: Result<fancy_regex::Regex, Box<fancy_regex::Error>>,
+    text: &str,
+    engine_label: &str,
+) -> RegexTestResult {
+    match compiled {
+        Ok(re) => match collect_fancy_matches(&re, text, MAX_TEST_MATCHES) {
+            Ok((matches, truncated)) => valid_test_result(matches, truncated),
+            Err(message) => test_runtime_error(message),
+        },
+        Err(e) => test_syntax_error(format!("{}正则表达式语法错误: {}", engine_label, e)),
+    }
+}
+
 async fn test_rust_regex(request: RegexTestRequest) -> Result<RegexTestResult, String> {
     Ok(run_emulated_test(
         build_rust_regex(&request.pattern, &request.flags),
@@ -443,7 +436,7 @@ async fn test_golang_regex(request: RegexTestRequest) -> Result<RegexTestResult,
 }
 
 async fn test_javascript_regex(request: RegexTestRequest) -> Result<RegexTestResult, String> {
-    Ok(run_emulated_test(
+    Ok(run_fancy_test(
         build_javascript_regex(&request.pattern, &request.flags),
         &request.text,
         "JavaScript",
@@ -451,13 +444,11 @@ async fn test_javascript_regex(request: RegexTestRequest) -> Result<RegexTestRes
 }
 
 async fn test_pcre_regex(request: RegexTestRequest) -> Result<RegexTestResult, String> {
-    match build_pcre_regex(&request.pattern, &request.flags) {
-        Ok(re) => match collect_pcre_matches(&re, request.text.as_bytes(), MAX_TEST_MATCHES) {
-            Ok((matches, truncated)) => Ok(valid_test_result(matches, truncated)),
-            Err(message) => Ok(test_runtime_error(message)),
-        },
-        Err(e) => Ok(test_syntax_error(format!("PCRE2正则表达式语法错误: {}", e))),
-    }
+    Ok(run_fancy_test(
+        build_pcre_regex(&request.pattern, &request.flags),
+        &request.text,
+        "PCRE",
+    ))
 }
 
 pub async fn replace_regex(
@@ -491,7 +482,7 @@ pub async fn replace_regex(
     }
 }
 
-/// regex crate 系的替换实现（rust/re2/golang/javascript 共用）。
+/// regex crate 系的替换实现（rust/re2/golang 共用）。
 /// 替换串按 regex crate 的语义展开 `$1` / `${name}` / `$name` / `$$`。
 fn replace_with_rust_regex(re: &regex::Regex, request: &RegexReplaceRequest) -> RegexReplaceResult {
     let text = request.text.as_str();
@@ -512,6 +503,60 @@ fn replace_with_rust_regex(re: &regex::Regex, request: &RegexReplaceRequest) -> 
     }
 }
 
+/// 计数包装器：复用 `fancy-regex` 原生 `&str` 替换展开（与 `regex` crate 完全同语义），
+/// 单次遍历同时统计实际替换次数并透传运行期错误。
+struct CountingReplacer<'a> {
+    replacement: &'a str,
+    count: usize,
+}
+
+impl fancy_regex::Replacer for &mut CountingReplacer<'_> {
+    fn replace_append(&mut self, caps: &fancy_regex::Captures<'_>, dst: &mut String) {
+        self.count += 1;
+        self.replacement.replace_append(caps, dst);
+    }
+}
+
+/// fancy-regex 系的替换实现（pcre/javascript 共用）。
+fn replace_with_fancy_regex(
+    re: &fancy_regex::Regex,
+    request: &RegexReplaceRequest,
+) -> RegexReplaceResult {
+    let text = request.text.as_str();
+    let replacement = request.replacement.as_str();
+
+    if request.replace_all {
+        let mut replacer = CountingReplacer {
+            replacement,
+            count: 0,
+        };
+        match re.try_replacen(text, 0, &mut replacer) {
+            Ok(replaced) => valid_replace_result(replaced.into_owned(), replacer.count),
+            Err(e) => {
+                replace_runtime_error(format!("正则匹配失败: {}（常见原因：回溯超出匹配限制）", e))
+            }
+        }
+    } else {
+        // 单次替换直接走 captures()：fancy-regex 的 try_replacen(text, 1, ...) 在迭代循环中会
+        // 继续求值第二处匹配后才 break，若后文触发回溯上限会误报失败。
+        match re.captures(text) {
+            Ok(Some(caps)) => {
+                let whole = caps.get(0).expect("captures 的第 0 组总是存在");
+                let mut out = String::with_capacity(text.len());
+                out.push_str(&text[..whole.start()]);
+                let mut rep = replacement;
+                fancy_regex::Replacer::replace_append(&mut rep, &caps, &mut out);
+                out.push_str(&text[whole.end()..]);
+                valid_replace_result(out, 1)
+            }
+            Ok(None) => valid_replace_result(text.to_string(), 0),
+            Err(e) => {
+                replace_runtime_error(format!("正则匹配失败: {}（常见原因：回溯超出匹配限制）", e))
+            }
+        }
+    }
+}
+
 fn run_emulated_replace(
     compiled: Result<regex::Regex, regex::Error>,
     request: &RegexReplaceRequest,
@@ -519,6 +564,17 @@ fn run_emulated_replace(
 ) -> RegexReplaceResult {
     match compiled {
         Ok(re) => replace_with_rust_regex(&re, request),
+        Err(e) => replace_syntax_error(format!("{}正则表达式语法错误: {}", engine_label, e)),
+    }
+}
+
+fn run_fancy_replace(
+    compiled: Result<fancy_regex::Regex, Box<fancy_regex::Error>>,
+    request: &RegexReplaceRequest,
+    engine_label: &str,
+) -> RegexReplaceResult {
+    match compiled {
+        Ok(re) => replace_with_fancy_regex(&re, request),
         Err(e) => replace_syntax_error(format!("{}正则表达式语法错误: {}", engine_label, e)),
     }
 }
@@ -550,145 +606,19 @@ async fn replace_golang_regex(request: RegexReplaceRequest) -> Result<RegexRepla
 async fn replace_javascript_regex(
     request: RegexReplaceRequest,
 ) -> Result<RegexReplaceResult, String> {
-    Ok(run_emulated_replace(
+    Ok(run_fancy_replace(
         build_javascript_regex(&request.pattern, &request.flags),
         &request,
         "JavaScript",
     ))
 }
 
-enum CaptureRef<'a> {
-    Number(usize),
-    Named(&'a str),
-}
-
-/// 解析 `$ref` / `${ref}`，返回引用与引用结束位置；语义与 regex crate
-/// 的 `Captures::expand` 保持一致。
-fn find_capture_ref(replacement: &[u8]) -> Option<(CaptureRef<'_>, usize)> {
-    if replacement.len() <= 1 || replacement[0] != b'$' {
-        return None;
-    }
-
-    if replacement[1] == b'{' {
-        let start = 2;
-        let mut end = start;
-        while end < replacement.len() && replacement[end] != b'}' {
-            end += 1;
-        }
-        if end >= replacement.len() {
-            return None;
-        }
-        let name = std::str::from_utf8(&replacement[start..end]).ok()?;
-        let cap = match name.parse::<usize>() {
-            Ok(index) => CaptureRef::Number(index),
-            Err(_) => CaptureRef::Named(name),
-        };
-        return Some((cap, end + 1));
-    }
-
-    let mut end = 1;
-    while replacement
-        .get(end)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-    {
-        end += 1;
-    }
-    if end == 1 {
-        return None;
-    }
-
-    let name = std::str::from_utf8(&replacement[1..end]).ok()?;
-    let cap = match name.parse::<usize>() {
-        Ok(index) => CaptureRef::Number(index),
-        Err(_) => CaptureRef::Named(name),
-    };
-    Some((cap, end))
-}
-
-/// PCRE2 的替换展开：与 regex crate 相同的 `$ref` / `${ref}` / `$$` 语义，
-/// 保证五个引擎的替换结果一致。
-fn expand_pcre_replacement(
-    replacement: &str,
-    captures: &pcre2::bytes::Captures<'_>,
-    dst: &mut Vec<u8>,
-) {
-    let mut rest = replacement;
-
-    while let Some(dollar) = rest.find('$') {
-        dst.extend_from_slice(&rest.as_bytes()[..dollar]);
-        rest = &rest[dollar..];
-
-        if rest.as_bytes().get(1) == Some(&b'$') {
-            dst.push(b'$');
-            rest = &rest[2..];
-            continue;
-        }
-
-        match find_capture_ref(rest.as_bytes()) {
-            Some((cap, end)) => {
-                let matched = match cap {
-                    CaptureRef::Number(index) => captures.get(index),
-                    CaptureRef::Named(name) => captures.name(name),
-                };
-                if let Some(m) = matched {
-                    dst.extend_from_slice(m.as_bytes());
-                }
-                rest = &rest[end..];
-            }
-            None => {
-                dst.push(b'$');
-                rest = &rest[1..];
-            }
-        }
-    }
-
-    dst.extend_from_slice(rest.as_bytes());
-}
-
 async fn replace_pcre_regex(request: RegexReplaceRequest) -> Result<RegexReplaceResult, String> {
-    match build_pcre_regex(&request.pattern, &request.flags) {
-        Ok(re) => {
-            let text_bytes = request.text.as_bytes();
-            let mut out = Vec::with_capacity(text_bytes.len());
-            let mut last = 0usize;
-            let mut replacement_count = 0usize;
-            let mut iter = re.captures_iter(text_bytes);
-
-            loop {
-                if !request.replace_all && replacement_count > 0 {
-                    break;
-                }
-                let Some(next) = iter.next() else {
-                    break;
-                };
-                let captures = match next {
-                    Ok(captures) => captures,
-                    Err(e) => {
-                        return Ok(replace_runtime_error(format!(
-                            "正则匹配失败: {}（常见原因：回溯超出 PCRE2 匹配限制）",
-                            e
-                        )));
-                    }
-                };
-
-                let whole = captures.get(0).expect("captures 的第 0 组总是存在");
-                out.extend_from_slice(&text_bytes[last..whole.start()]);
-                expand_pcre_replacement(&request.replacement, &captures, &mut out);
-                last = whole.end();
-                replacement_count += 1;
-            }
-
-            out.extend_from_slice(&text_bytes[last..]);
-            Ok(valid_replace_result(
-                String::from_utf8_lossy(&out).into_owned(),
-                replacement_count,
-            ))
-        }
-        Err(e) => Ok(replace_syntax_error(format!(
-            "PCRE2正则表达式语法错误: {}",
-            e
-        ))),
-    }
+    Ok(run_fancy_replace(
+        build_pcre_regex(&request.pattern, &request.flags),
+        &request,
+        "PCRE",
+    ))
 }
 
 pub async fn validate_regex(
@@ -922,16 +852,16 @@ mod tests {
     }
 
     /// 校验必须与实际执行使用同一套编译配置：PCRE 默认 unicode=true 时
-    /// `\x{4e2d}` 应通过校验（旧实现校验用非 UTF builder，误报语法错误）。
+    /// `\u{4e2d}` 应通过校验并准确匹配中文。
     #[tokio::test]
     async fn validate_matches_test_for_pcre_utf_pattern() {
-        let pattern = r"\x{4e2d}".to_string();
+        let pattern = r"\u{4e2d}".to_string();
         let flags = default_flags();
 
         let is_valid = validate_regex(pattern.clone(), flags.clone(), "pcre".to_string())
             .await
             .unwrap();
-        assert!(is_valid, "PCRE UTF 模式下 \\x{{4e2d}} 应通过校验");
+        assert!(is_valid, "PCRE UTF 模式下 \\u{{4e2d}} 应通过校验");
 
         let result = test_regex(pattern, "中".to_string(), flags, "pcre".to_string())
             .await
@@ -939,6 +869,39 @@ mod tests {
         assert!(result.is_valid);
         assert_eq!(result.match_count, 1);
         assert_eq!(result.matches[0].full_match, "中");
+    }
+
+    /// PCRE 与 JavaScript 引擎均支持环视断言与反向引用。
+    #[tokio::test]
+    async fn pcre_and_javascript_support_lookaround_and_backreference() {
+        for engine in ["pcre", "javascript"] {
+            // 先行 + 后行断言
+            let look = test_regex(
+                r"(?<=\$)\d+(?=\.00)".to_string(),
+                "$12.00 $34.50 $99.00".to_string(),
+                default_flags(),
+                engine.to_string(),
+            )
+            .await
+            .unwrap();
+            assert!(look.is_valid, "{engine} 应支持环视断言");
+            assert_eq!(look.match_count, 2, "{engine}");
+            assert_eq!(look.matches[0].full_match, "12", "{engine}");
+            assert_eq!(look.matches[1].full_match, "99", "{engine}");
+
+            // 反向引用
+            let backref = test_regex(
+                r"(\w+)\s+\1".to_string(),
+                "hello hello world".to_string(),
+                default_flags(),
+                engine.to_string(),
+            )
+            .await
+            .unwrap();
+            assert!(backref.is_valid, "{engine} 应支持反向引用");
+            assert_eq!(backref.match_count, 1, "{engine}");
+            assert_eq!(backref.matches[0].full_match, "hello hello", "{engine}");
+        }
     }
 
     /// 校验必须跟随 flags：关闭 Unicode 后 Rust 引擎的 `.` 无法编译。
@@ -1034,7 +997,7 @@ mod tests {
         }
     }
 
-    /// PCRE 自实现的展开器要与 regex crate 的语义逐项一致。
+    /// PCRE 替换展开要与 regex crate 的语义逐项一致。
     #[tokio::test]
     async fn pcre_replacement_expansion_matches_regex_semantics() {
         let cases = [
@@ -1159,12 +1122,13 @@ mod tests {
         }
     }
 
-    /// PCRE 模式合法但匹配超出回溯限制时，应报运行期错误而非「语法错误」。
+    /// 模式合法但匹配超出回溯限制时，应报运行期错误而非「语法错误」。
     #[tokio::test]
     async fn pcre_match_limit_is_reported_as_runtime_error() {
+        // 含环视断言迫使进入回溯 VM，30 个 'a' + '!' 稳定触发默认 1_000_000 回溯上限
         let result = test_regex(
-            "(*LIMIT_MATCH=1)(a+)+$".to_string(),
-            "a".repeat(100),
+            r"^(a+)+(?=\w)b$".to_string(),
+            format!("{}!", "a".repeat(30)),
             default_flags(),
             "pcre".to_string(),
         )
@@ -1182,5 +1146,54 @@ mod tests {
             "错误信息应说明匹配失败: {:?}",
             result.error_message
         );
+    }
+
+    /// PCRE 始终按 Unicode 处理：即使请求带 unicode=false，简单模式与环视模式行为也保持一致。
+    #[tokio::test]
+    async fn pcre_always_uses_unicode_consistently() {
+        assert!(!engine_supports_unicode("pcre"));
+        assert!(engine_supports_unicode("rust"));
+
+        let mut flags = default_flags();
+        flags.unicode = false;
+
+        for pattern in [r"\w+", r"(?=\w)\w+", "."] {
+            let res = test_regex(
+                pattern.to_string(),
+                "中".to_string(),
+                flags.clone(),
+                "pcre".to_string(),
+            )
+            .await
+            .unwrap();
+            assert!(res.is_valid, "PCRE 模式 {pattern} 应按 Unicode 合法编译");
+            assert_eq!(res.match_count, 1, "PCRE 模式 {pattern}");
+            assert_eq!(res.matches[0].full_match, "中", "PCRE 模式 {pattern}");
+        }
+    }
+
+    /// 关闭「替换所有」时仅匹配首处，后文即使会触发回溯超限也不应扫描并报错。
+    #[tokio::test]
+    async fn pcre_single_replace_does_not_scan_after_first_match() {
+        let tail = format!("{}!", "a".repeat(30));
+        let text = format!("ab {tail}");
+        let res = replace_regex(
+            r"(a+)+(?=\w)b".to_string(),
+            text.clone(),
+            "[$1]".to_string(),
+            default_flags(),
+            "pcre".to_string(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            res.is_valid,
+            "单次替换不应扫描后文触发回溯失败: {:?}",
+            res.error_message
+        );
+        assert_eq!(res.replacement_count, 1);
+        assert_eq!(res.result.as_deref(), Some(format!("[a] {tail}").as_str()));
     }
 }

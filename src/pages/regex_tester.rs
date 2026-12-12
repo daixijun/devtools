@@ -347,10 +347,15 @@ impl RegexTester {
         // 正则标志 checkbox（2 列；字段为 core RegexFlags 的 snake_case 命名）
         let unicode_supported = engine_supports_unicode(self.engine);
         let swap_greed_supported = engine_supports_swap_greed(self.engine);
-        // 近似引擎的能力差异合并成一行提示，避免挤压 750 高窗口的可用高度。
+        // 引擎的能力差异合并成一行提示，避免挤压 750 高窗口的可用高度。
         let engine_note = match self.engine {
+            "pcre" => Some(t(
+                "纯 Rust 兼容实现；支持环视与反向引用，始终按 Unicode 处理，不含 PCRE2 控制动词",
+            )),
             "re2" | "golang" => Some(t("近似仿真；始终按 Unicode 处理")),
-            "javascript" => Some(t("近似仿真；始终按 Unicode 处理；不支持非贪婪 (U) 标志")),
+            "javascript" => Some(t(
+                "支持环视与反向引用；始终按 Unicode 处理；不支持非贪婪 (U) 标志",
+            )),
             _ => None,
         };
         let flag_i = Checkbox::new("rt-flag-i")

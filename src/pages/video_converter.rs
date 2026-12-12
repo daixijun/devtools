@@ -1,8 +1,8 @@
 //! 视频格式转换器。
 //!
-//! 功能：挂载检查 FFmpeg（不可用时红横幅 + 全部控件禁用）、源/目标格式选择、
-//! 指定输出目录 / 删除源文件（红字警告）、添加文件/目录（递归）、逐个
-//! get_video_info 回填时长/分辨率、文件表格、逐个 convert_video 批量转换 + 进度条。
+//! 功能：挂载检查 FFmpeg（系统 PATH 优先，缺失时支持应用内一键下载托管副本）、
+//! 源/目标格式选择、指定输出目录 / 删除源文件（红字警告）、添加文件/目录（递归）、
+//! 逐个 get_video_info 回填时长/分辨率、文件表格、逐个 convert_video 批量转换 + 进度条。
 //!
 //! 实现说明：
 //! - 转换进度：core 的 convert_video 不回报 ffmpeg 单文件进度，进度条按
@@ -11,7 +11,7 @@
 //!   直接删除列表项（不会删除磁盘文件，仅移出待转换列表）。
 //! - 「错误信息」列截断 30 字符（与历史版本一致），完整错误仍保留在行数据中。
 //! - 转换期间禁用行删除（历史版本只禁用正在转换的行；避免批量循环中索引漂移）。
-//! - Select 组件无 disabled 支持：FFmpeg 未安装时仍可查看格式下拉，
+//! - Select 组件无 disabled 支持：FFmpeg 未就绪时仍可查看格式下拉，
 //!   但所有动作按钮/复选框均禁用，动作入口全部收敛在按钮上。
 
 use std::collections::HashSet;
@@ -29,7 +29,9 @@ use gpui_component::{
 
 use devtools::i18n::t;
 use devtools::tools::video_converter::{
-    check_ffmpeg_available, convert_video, get_video_info, VideoConversionRequest,
+    convert_video, download_managed_ffmpeg, get_ffmpeg_source, get_video_info,
+    platform_download_urls, DownloadCancel, FfmpegDownloadEvent, FfmpegSource,
+    VideoConversionRequest,
 };
 
 use crate::components::select::{select_state, SimpleSelectDelegate};
@@ -72,9 +74,29 @@ struct VideoItem {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadStage {
+    Downloading,
+    Verifying,
+    Installing,
+}
+
+enum FfmpegState {
+    Checking,
+    Ready(FfmpegSource),
+    Missing { last_error: Option<String> },
+    Downloading { progress: f32, stage: DownloadStage },
+}
+
 pub struct VideoConverter {
-    /// FFmpeg 可用性：None=检查中 / Some(true|false)
-    ffmpeg: Option<bool>,
+    /// FFmpeg 就绪状态（系统安装 / 应用托管 / 缺失 / 下载中）
+    ffmpeg: FfmpegState,
+    /// 取消托管 FFmpeg 下载句柄（点取消或关闭视图时触发）
+    download_cancel: DownloadCancel,
+    /// 下载任务会话序号：取消或重开下载后递增，丢弃旧任务的过期事件
+    download_seq: u64,
+    /// 检测任务会话序号：避免过期检测覆盖新发起的下载或重新检测状态
+    recheck_seq: u64,
 
     source_select: Entity<SelectState<SimpleSelectDelegate>>,
     target_select: Entity<SelectState<SimpleSelectDelegate>>,
@@ -97,25 +119,18 @@ pub struct VideoConverter {
     error: Option<String>,
 }
 
+impl Drop for VideoConverter {
+    fn drop(&mut self) {
+        self.download_cancel.cancel();
+    }
+}
+
 impl VideoConverter {
     pub fn create_view(window: &mut Window, cx: &mut App) -> gpui::AnyView {
         cx.new(|cx| Self::new(window, cx)).into()
     }
 
     fn new(window: &mut Window, cx: &mut gpui::Context<Self>) -> Self {
-        // 挂载即检查 FFmpeg 可用性
-        let mut rx = crate::core_rt::submit(cx, async move { check_ffmpeg_available().await });
-        cx.spawn(async move |this, cx| {
-            let Some(result) = rx.next().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.ffmpeg = Some(result.unwrap_or(false));
-                cx.notify();
-            });
-        })
-        .detach();
-
         let mut source_options: Vec<(&str, &str)> = vec![("auto", t("自动检测"))];
         source_options.extend(VIDEO_FORMATS);
         let source_select = select_state(window, cx, &source_options, 0);
@@ -142,8 +157,11 @@ impl VideoConverter {
         )
         .detach();
 
-        Self {
-            ffmpeg: None,
+        let mut this = Self {
+            ffmpeg: FfmpegState::Checking,
+            download_cancel: DownloadCancel::new(),
+            download_seq: 0,
+            recheck_seq: 0,
             source_select,
             target_select,
             source_format: "auto".into(),
@@ -157,7 +175,113 @@ impl VideoConverter {
             batch_loading: false,
             banner: None,
             error: None,
-        }
+        };
+        this.recheck_ffmpeg(cx);
+        this
+    }
+
+    /// 探测 FFmpeg 可用性（系统 PATH 优先，缺失时检查托管目录）。
+    fn recheck_ffmpeg(&mut self, cx: &mut gpui::Context<Self>) {
+        self.recheck_seq = self.recheck_seq.wrapping_add(1);
+        let seq = self.recheck_seq;
+        self.ffmpeg = FfmpegState::Checking;
+        cx.notify();
+
+        let mut rx = crate::core_rt::submit(cx, async move { get_ffmpeg_source().await });
+        cx.spawn(async move |this, cx| {
+            let Some(source) = rx.next().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.recheck_seq != seq {
+                    return;
+                }
+                this.ffmpeg = if source.is_available() {
+                    FfmpegState::Ready(source)
+                } else {
+                    FfmpegState::Missing { last_error: None }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 一键下载并安装应用托管版 FFmpeg。
+    fn start_download_ffmpeg(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        // 防御性中止任何在途下载与检测，并递增会话序号隔离旧事件流
+        self.download_cancel.cancel();
+        self.download_cancel = DownloadCancel::new();
+        self.download_seq = self.download_seq.wrapping_add(1);
+        self.recheck_seq = self.recheck_seq.wrapping_add(1);
+        let seq = self.download_seq;
+        let cancel = self.download_cancel.clone();
+        self.ffmpeg = FfmpegState::Downloading {
+            progress: 0.0,
+            stage: DownloadStage::Downloading,
+        };
+        self.error = None;
+        cx.notify();
+
+        let mut rx = crate::core_rt::submit_multi(cx, move |tx| async move {
+            download_managed_ffmpeg(tx, cancel).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = rx.next().await {
+                let alive = this
+                    .update_in(cx, |this, window, cx| {
+                        if this.download_seq != seq {
+                            return;
+                        }
+                        match event {
+                            FfmpegDownloadEvent::Progress(pct) => {
+                                if let FfmpegState::Downloading { progress, .. } = &mut this.ffmpeg
+                                {
+                                    *progress = pct;
+                                    cx.notify();
+                                }
+                            }
+                            FfmpegDownloadEvent::Verifying => {
+                                if let FfmpegState::Downloading { stage, .. } = &mut this.ffmpeg {
+                                    *stage = DownloadStage::Verifying;
+                                    cx.notify();
+                                }
+                            }
+                            FfmpegDownloadEvent::Installing => {
+                                if let FfmpegState::Downloading { stage, .. } = &mut this.ffmpeg {
+                                    *stage = DownloadStage::Installing;
+                                    cx.notify();
+                                }
+                            }
+                            FfmpegDownloadEvent::Finished(path) => {
+                                this.ffmpeg = FfmpegState::Ready(FfmpegSource::Managed(path));
+                                this.error = None;
+                                notify::toast_success(window, cx, t("FFmpeg 下载安装完成"));
+                                cx.notify();
+                            }
+                            FfmpegDownloadEvent::Failed(msg) => {
+                                this.ffmpeg = FfmpegState::Missing {
+                                    last_error: Some(msg),
+                                };
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 取消托管 FFmpeg 下载并回到未安装提示状态。
+    fn cancel_download_ffmpeg(&mut self, cx: &mut gpui::Context<Self>) {
+        self.download_seq = self.download_seq.wrapping_add(1);
+        self.download_cancel.cancel();
+        self.ffmpeg = FfmpegState::Missing { last_error: None };
+        cx.notify();
     }
 
     // ------------------------------------------------------------------
@@ -369,8 +493,8 @@ impl VideoConverter {
             cx.notify();
             return;
         }
-        if self.ffmpeg != Some(true) {
-            self.error = Some(t("FFmpeg 未安装，无法开始转换。请先安装 FFmpeg。").into());
+        if !self.ffmpeg_ready() {
+            self.error = Some(t("FFmpeg 未就绪，请先一键下载或手动安装 FFmpeg。").into());
             cx.notify();
             return;
         }
@@ -508,8 +632,12 @@ impl VideoConverter {
     // 渲染
     // ------------------------------------------------------------------
 
+    fn ffmpeg_ready(&self) -> bool {
+        matches!(self.ffmpeg, FfmpegState::Ready(_))
+    }
+
     fn ffmpeg_unavailable(&self) -> bool {
-        self.ffmpeg == Some(false)
+        !self.ffmpeg_ready()
     }
 
     fn settings_panel(&self, cx: &mut gpui::Context<Self>) -> gpui::Div {
@@ -849,6 +977,110 @@ impl VideoConverter {
                     ),
             )
     }
+    fn render_ffmpeg_banner(&self, cx: &mut gpui::Context<Self>) -> Option<gpui::Div> {
+        let theme = cx.theme().clone();
+        match &self.ffmpeg {
+            FfmpegState::Checking => Some(ui::loading_row(t("正在检查 FFmpeg 安装状态..."), cx)),
+            FfmpegState::Ready(FfmpegSource::Managed(_)) => Some(ui::rich_banner(
+                t("已启用应用内置管理的 FFmpeg 组件"),
+                theme.colors.success,
+                cx,
+            )),
+            FfmpegState::Ready(_) => None,
+            FfmpegState::Downloading { progress, stage } => {
+                let pct = (*progress * 100.0).round() as u32;
+                let title = match stage {
+                    DownloadStage::Downloading => {
+                        format!("{} {pct}%", t("正在下载 FFmpeg 组件..."))
+                    }
+                    DownloadStage::Verifying => t("正在校验完整性（SHA-256）...").to_string(),
+                    DownloadStage::Installing => t("正在解压并验证 FFmpeg...").to_string(),
+                };
+                let mut banner = ui::rich_banner(&title, theme.colors.info, cx)
+                    .flex_col()
+                    .items_stretch()
+                    .gap_2();
+                if *stage == DownloadStage::Downloading {
+                    banner = banner
+                        .child(Progress::new("vc-dl-progress").value(*progress * 100.0))
+                        .child(div().flex().justify_end().child(ui::secondary_button(
+                            "vc-dl-cancel",
+                            t("取消"),
+                            cx.listener(|this, _ev, _window, cx| {
+                                this.cancel_download_ffmpeg(cx);
+                            }),
+                        )));
+                }
+                Some(banner)
+            }
+            FfmpegState::Missing { last_error } => {
+                let can_auto_download = !platform_download_urls().is_empty();
+                let mut actions = div().flex().items_center().gap_2();
+                if can_auto_download {
+                    actions = actions.child(ui::primary_button(
+                        "vc-dl-ffmpeg",
+                        t("一键下载 FFmpeg"),
+                        cx.listener(|this, _ev, window, cx| {
+                            this.start_download_ffmpeg(window, cx);
+                        }),
+                    ));
+                }
+                actions = actions.child(ui::secondary_button(
+                    "vc-recheck-ffmpeg",
+                    t("重新检测"),
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.recheck_ffmpeg(cx);
+                    }),
+                ));
+
+                let mut banner = ui::rich_banner(
+                    t("未检测到 FFmpeg，下载组件后即可使用视频转换功能"),
+                    theme.colors.warning,
+                    cx,
+                )
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .child(actions);
+
+                if let Some(err) = last_error {
+                    banner = banner.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme.colors.danger)
+                            .child(err.clone()),
+                    );
+                }
+
+                banner = banner.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .text_size(px(12.))
+                        .text_color(theme.colors.muted_foreground)
+                        .child(div().child(t("或手动安装后点击「重新检测」：")))
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .child("• macOS: brew install ffmpeg"),
+                        )
+                        .child(div().child(t("• Windows: 下载 FFmpeg 并添加到 PATH")))
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .child("• Linux: sudo apt install ffmpeg (Ubuntu/Debian)"),
+                        )
+                        .child(
+                            div()
+                                .font_family("Menlo")
+                                .child("• Linux: sudo dnf install ffmpeg (Fedora)"),
+                        ),
+                );
+                Some(banner)
+            }
+        }
+    }
 }
 
 /// 固定宽度单元格（超长文本省略号截断）。
@@ -868,48 +1100,8 @@ impl gpui::Render for VideoConverter {
         let unavailable = self.ffmpeg_unavailable();
 
         ui::tool_page("videoconverter")
-            // FFmpeg 状态：检查中 / 未安装红横幅
-            .when(self.ffmpeg.is_none(), |page| {
-                page.child(ui::loading_row(t("正在检查 FFmpeg 安装状态..."), cx))
-            })
-            .when(unavailable, |page| {
-                page.child(
-                    ui::rich_banner(
-                        t("❌ FFmpeg 未安装，无法使用视频转换功能"),
-                        theme.colors.danger,
-                        cx,
-                    )
-                    .flex_col()
-                    .items_start()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .text_size(px(12.))
-                            .text_color(theme.colors.danger)
-                            .child(div().child(t("安装方法：")))
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .child("• macOS: brew install ffmpeg"),
-                            )
-                            .child(div().child(t("• Windows: 下载 FFmpeg 并添加到 PATH")))
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .child("• Linux: sudo apt install ffmpeg (Ubuntu/Debian)"),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .child("• Linux: sudo dnf install ffmpeg (Fedora)"),
-                            )
-                            .child(div().child(t("安装完成后请重新打开本工具窗口。"))),
-                    ),
-                )
-            })
+            // FFmpeg 状态：检查中 / 未安装（含一键下载）/ 下载进度 / 托管就绪
+            .children(self.render_ffmpeg_banner(cx))
             // 转换设置卡
             .child(
                 ui::card(cx)

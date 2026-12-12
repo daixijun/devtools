@@ -285,12 +285,15 @@ fn compress_image_inner(
             .map_err(|e| format!("JPEG 编码失败: {}", e))?;
         }
         ImageFormat::WebP => {
-            // image crate 的 WebP 编码器仅支持无损
+            // lossless 模式走无损 VP8L，quality 模式走有损 VP8（按质量参数控制体积）
             let mut out_file = std::fs::File::create(output_path)
                 .map_err(|e| format!("创建输出文件失败: {}", e))?;
-            let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out_file);
-            img.write_with_encoder(encoder)
-                .map_err(|e| format!("WebP 编码失败: {}", e))?;
+            let quality = if request.mode == "lossless" {
+                None
+            } else {
+                Some(request.quality.unwrap_or(80).clamp(1, 100))
+            };
+            crate::utils::image::encode_webp(&img, quality, &mut out_file)?;
         }
         ImageFormat::Gif => {
             let mut out_file = std::fs::File::create(output_path)
@@ -399,4 +402,66 @@ pub async fn read_image_data_url(
         width,
         height,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn webp_quality_mode_compresses_smaller_than_lossless() {
+        let dir = std::env::temp_dir().join("devtools-webp-compress-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("noise.png");
+        let mut rgb = image::RgbImage::new(128, 128);
+        for (x, y, px) in rgb.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                ((x * 3 + y) % 256) as u8,
+                ((x ^ (y * 5)) % 256) as u8,
+                ((x.wrapping_mul(y) + 29) % 256) as u8,
+            ]);
+        }
+        DynamicImage::ImageRgb8(rgb).save(&src).unwrap();
+
+        let out_lossless = dir.join("lossless.webp");
+        let out_quality = dir.join("quality.webp");
+
+        let r_lossless = compress_image(CompressRequest {
+            input_path: src.to_string_lossy().into_owned(),
+            output_path: out_lossless.to_string_lossy().into_owned(),
+            mode: "lossless".into(),
+            quality: None,
+            max_width: None,
+            max_height: None,
+            output_format: "webp".into(),
+            remove_exif: true,
+            png_optimize_level: None,
+        })
+        .await
+        .expect("无损 WebP 压缩应成功");
+
+        let r_quality = compress_image(CompressRequest {
+            input_path: src.to_string_lossy().into_owned(),
+            output_path: out_quality.to_string_lossy().into_owned(),
+            mode: "quality".into(),
+            quality: Some(60),
+            max_width: None,
+            max_height: None,
+            output_format: "webp".into(),
+            remove_exif: true,
+            png_optimize_level: None,
+        })
+        .await
+        .expect("有损 WebP 压缩应成功");
+
+        assert!(
+            r_quality.compressed_size < r_lossless.compressed_size,
+            "有损 WebP ({}) 应小于无损 WebP ({})",
+            r_quality.compressed_size,
+            r_lossless.compressed_size
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

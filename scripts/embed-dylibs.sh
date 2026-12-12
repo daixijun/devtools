@@ -1,9 +1,9 @@
 #!/bin/bash
 # DevTools.app 动态库嵌入（修复在无 Homebrew 机器上的启动闪退）。
 #
-# 背景：cargo 产物直接链接 Homebrew 绝对路径 dylib（libheif / pcre2 及其
-# 传递依赖），没装 Homebrew 的机器上 dyld 找不到这些路径，启动即
-# "Library not loaded" 崩溃。本脚本三步解决：
+# 背景：防止未来引入的依赖意外链接 Homebrew 绝对路径 dylib（在未装 Homebrew 的
+# 机器上会启动即 "Library not loaded" 崩溃）；当前纯 Rust 依赖下通常为 0 个 dylib，
+# 保留此步骤作为安全兜底与 ad-hoc 重签。本脚本三步处理：
 #   1. 递归收集主二进制的非系统 dylib → Contents/Frameworks/
 #   2. 引用统一改写为 @rpath/<basename>，主二进制加
 #      LC_RPATH @executable_path/../Frameworks
@@ -60,22 +60,37 @@ while [ -n "${PENDING// /}" ]; do
   PENDING="$NEXT"
 done
 
-# ---- 2. 引用改写为 @rpath（主二进制与各 dylib 的非系统依赖逐条替换）----
-rewrite_refs() {
-  local f="$1" dep
-  while IFS= read -r dep; do
-    is_system_lib "$dep" || install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$f"
-  done < <(otool -L "$f" | awk 'NR>1 {print $1}')
-}
-rewrite_refs "$BIN"
-for lib in "$FW"/*; do rewrite_refs "$lib"; done
-# add_rpath 重复执行会报 already has，吞掉即可
-install_name_tool -add_rpath "@executable_path/../Frameworks" "$BIN" 2>/dev/null || true
+COUNT=$(ls "$FW" | wc -l | tr -d ' ')
+
+# ---- 2. 引用改写为 @rpath（仅在存在非系统动态库时改写）----
+if [ "$COUNT" -gt 0 ]; then
+  rewrite_refs() {
+    local f="$1" dep
+    while IFS= read -r dep; do
+      is_system_lib "$dep" || install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$f"
+    done < <(otool -L "$f" | awk 'NR>1 {print $1}')
+  }
+  rewrite_refs "$BIN"
+  for lib in "$FW"/*; do
+    if [ -f "$lib" ]; then
+      rewrite_refs "$lib"
+    fi
+  done
+  # add_rpath 重复执行会报 already has，吞掉即可
+  install_name_tool -add_rpath "@executable_path/../Frameworks" "$BIN" 2>/dev/null || true
+else
+  rmdir "$FW" 2>/dev/null || true
+fi
 
 # ---- 3. ad-hoc 重签（先 dylib 后 bundle）----
 echo "▶ 重签名（ad-hoc）"
-for lib in "$FW"/*; do codesign --force --sign - "$lib"; done
+if [ "$COUNT" -gt 0 ]; then
+  for lib in "$FW"/*; do
+    if [ -f "$lib" ]; then
+      codesign --force --sign - "$lib"
+    fi
+  done
+fi
 codesign --force --sign - "$APP"
 codesign --verify --strict "$APP" 2>/dev/null
-COUNT=$(ls "$FW" | wc -l | tr -d ' ')
 echo "✅ 完成：嵌入 $COUNT 个动态库"

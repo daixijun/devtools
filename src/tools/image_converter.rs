@@ -1,6 +1,4 @@
 use image::{self, DynamicImage, ImageFormat};
-#[cfg(target_os = "macos")]
-use libheif_sys::*;
 use nom_exif::{EntryValue, ExifIter, MediaParser, MediaSource};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -87,188 +85,9 @@ fn validate_input_file(input_path: &str) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-/// 使用 libheif 读取 HEIC 图片
-#[cfg(target_os = "macos")]
+/// 使用纯 Rust `heic-decoder` 读取 HEIC/HEIF 图片（全平台通用）
 fn read_heic_image(input_path: &Path) -> Result<DynamicImage, String> {
-    // 读取文件数据
-    let file_data = std::fs::read(input_path).map_err(|e| format!("读取 HEIC 文件失败: {}", e))?;
-
-    // 初始化 libheif 上下文
-    let ctx = unsafe { heif_context_alloc() };
-    if ctx.is_null() {
-        return Err("无法分配 HEIF 上下文".to_string());
-    }
-
-    // 确保上下文在函数结束时被释放
-    let _ctx_guard = ContextGuard(ctx);
-
-    // 读取 HEIC 数据到上下文
-    let result = unsafe {
-        heif_context_read_from_memory_without_copy(
-            ctx,
-            file_data.as_ptr() as *const _,
-            file_data.len(),
-            std::ptr::null_mut(),
-        )
-    };
-
-    if result.code != heif_error_code_heif_error_Ok {
-        return Err(format!("解析 HEIC 数据失败: {}", error_message(&result)));
-    }
-
-    // 获取主图像
-    let mut handle = std::ptr::null_mut();
-    let result = unsafe { heif_context_get_primary_image_handle(ctx, &mut handle) };
-
-    if result.code != heif_error_code_heif_error_Ok {
-        return Err(format!("获取主图像失败: {}", error_message(&result)));
-    }
-
-    // 确保句柄在函数结束时被释放
-    let _handle_guard = ImageHandleGuard(handle);
-
-    // 解码图像
-    let mut img = std::ptr::null_mut();
-    let result = unsafe {
-        heif_decode_image(
-            handle,
-            &mut img,
-            heif_colorspace_heif_colorspace_RGB,
-            heif_chroma_heif_chroma_interleaved_RGBA,
-            std::ptr::null_mut(),
-        )
-    };
-
-    if result.code != heif_error_code_heif_error_Ok {
-        return Err(format!("解码图像失败: {}", error_message(&result)));
-    }
-
-    // 确保图像在函数结束时被释放
-    let _img_guard = ImageGuard(img);
-
-    // 按行拷贝像素平面（stride 感知，见 copy_heif_rgba_plane 文档）
-    let img_buffer = copy_heif_rgba_plane(img)?;
-
-    // 转换为 DynamicImage
-    Ok(DynamicImage::ImageRgba8(img_buffer))
-}
-
-/// 从解码后的 HEIF 图像按行拷贝 interleaved RGBA 平面。
-///
-/// libheif 契约（heif_image.h）：stride 是独立的「每行字节数」，按对齐规则
-/// 可能大于 width×4，不能把平面当作紧密排列缓冲整体拷贝（宽度不满足
-/// 特定条件时会逐行错位）；stride 与尺寸相乘须用 checked_mul，
-/// 超大图溢出会导致非法内存访问。宽高取自解码后的图像本体
-///（而非解码前的 handle——两者可能因旋转/裁剪不一致）。
-#[cfg(target_os = "macos")]
-fn copy_heif_rgba_plane(
-    img: *mut heif_image,
-) -> Result<image::ImageBuffer<image::Rgba<u8>, Vec<u8>>, String> {
-    let width = unsafe { heif_image_get_width(img, heif_channel_heif_channel_interleaved) };
-    let height = unsafe { heif_image_get_height(img, heif_channel_heif_channel_interleaved) };
-    if width <= 0 || height <= 0 {
-        return Err("图像尺寸无效".to_string());
-    }
-    // HEIC 绕过 image crate 的分配上限，解码前按同一标准预检
-    crate::utils::image::validate_dimensions(width as u32, height as u32)?;
-
-    let mut stride: usize = 0;
-    let data_ptr = unsafe {
-        heif_image_get_plane_readonly2(img, heif_channel_heif_channel_interleaved, &mut stride)
-    };
-    if data_ptr.is_null() {
-        return Err("无法获取图像数据".to_string());
-    }
-
-    let width_usize = width as usize;
-    let height_usize = height as usize;
-    let row_bytes = width_usize
-        .checked_mul(4)
-        .ok_or_else(|| "图像尺寸过大".to_string())?;
-    if stride < row_bytes {
-        return Err(format!(
-            "libheif 行跨度异常: stride={stride} 小于所需 {row_bytes}"
-        ));
-    }
-    let total = row_bytes
-        .checked_mul(height_usize)
-        .ok_or_else(|| "图像尺寸过大".to_string())?;
-
-    let mut buf = Vec::with_capacity(total);
-    for row in 0..height_usize {
-        let offset = row
-            .checked_mul(stride)
-            .ok_or_else(|| "图像尺寸过大".to_string())?;
-        // SAFETY: data_ptr 由 libheif 返回，指向 stride × height 的合法平面内存；
-        // 每行取 [offset, offset + row_bytes)，恒在平面范围内
-        let row_slice = unsafe { std::slice::from_raw_parts(data_ptr.add(offset), row_bytes) };
-        buf.extend_from_slice(row_slice);
-    }
-
-    image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(width as u32, height as u32, buf)
-        .ok_or_else(|| "图像数据长度不匹配".to_string())
-}
-
-/// 非 macOS 平台无 libheif（HEIF 属 Apple 生态），HEIC 输入直接报不支持
-#[cfg(not(target_os = "macos"))]
-fn read_heic_image(_input_path: &Path) -> Result<DynamicImage, String> {
-    Err("当前平台不支持 HEIC/HEIF 图片".to_string())
-}
-
-/// 上下文守卫，确保正确释放
-#[cfg(target_os = "macos")]
-struct ContextGuard(*mut heif_context);
-#[cfg(target_os = "macos")]
-impl Drop for ContextGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                heif_context_free(self.0);
-            }
-        }
-    }
-}
-
-/// 图像句柄守卫，确保正确释放
-#[cfg(target_os = "macos")]
-struct ImageHandleGuard(*mut heif_image_handle);
-#[cfg(target_os = "macos")]
-impl Drop for ImageHandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                heif_image_handle_release(self.0);
-            }
-        }
-    }
-}
-
-/// 图像守卫，确保正确释放
-#[cfg(target_os = "macos")]
-struct ImageGuard(*mut heif_image);
-#[cfg(target_os = "macos")]
-impl Drop for ImageGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                heif_image_release(self.0);
-            }
-        }
-    }
-}
-
-/// 获取错误消息
-#[cfg(target_os = "macos")]
-fn error_message(error: &heif_error) -> String {
-    unsafe {
-        if !error.message.is_null() {
-            std::ffi::CStr::from_ptr(error.message)
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            format!("Unknown error (code: {})", error.code)
-        }
-    }
+    crate::utils::image::open_heic_limited(input_path)
 }
 
 /// 使用 nom-exif 提取详细的 EXIF 信息
@@ -441,47 +260,9 @@ fn get_image_info(input_path: &Path) -> Result<ImageInfo, String> {
     })
 }
 
-/// 获取 HEIC 图片信息
-#[cfg(target_os = "macos")]
+/// 获取 HEIC/HEIF 图片信息（纯 Rust 解析容器头，无需解码像素，全平台通用）
 fn get_heic_image_info(input_path: &Path) -> Result<ImageInfo, String> {
-    // 读取文件数据
-    let file_data = std::fs::read(input_path).map_err(|e| format!("读取 HEIC 文件失败: {}", e))?;
-
-    // 初始化 libheif 上下文
-    let ctx = unsafe { heif_context_alloc() };
-    if ctx.is_null() {
-        return Err("无法分配 HEIF 上下文".to_string());
-    }
-
-    let _ctx_guard = ContextGuard(ctx);
-
-    // 读取 HEIC 数据到上下文
-    let result = unsafe {
-        heif_context_read_from_memory_without_copy(
-            ctx,
-            file_data.as_ptr() as *const _,
-            file_data.len(),
-            std::ptr::null_mut(),
-        )
-    };
-
-    if result.code != heif_error_code_heif_error_Ok {
-        return Err(format!("解析 HEIC 数据失败: {}", error_message(&result)));
-    }
-
-    // 获取主图像
-    let mut handle = std::ptr::null_mut();
-    let result = unsafe { heif_context_get_primary_image_handle(ctx, &mut handle) };
-
-    if result.code != heif_error_code_heif_error_Ok {
-        return Err(format!("获取主图像失败: {}", error_message(&result)));
-    }
-
-    let _handle_guard = ImageHandleGuard(handle);
-
-    // 获取图像信息
-    let width = unsafe { heif_image_handle_get_width(handle) };
-    let height = unsafe { heif_image_handle_get_height(handle) };
+    let (width, height) = crate::utils::image::probe_heic_dimensions(input_path)?;
 
     // 提取 EXIF 信息
     let exif_data = extract_exif_data(input_path)?;
@@ -502,12 +283,6 @@ fn get_heic_image_info(input_path: &Path) -> Result<ImageInfo, String> {
         path: input_path.to_string_lossy().to_string(),
         exif_data,
     })
-}
-
-/// 非 macOS 平台无 libheif，HEIC 信息读取同样报不支持
-#[cfg(not(target_os = "macos"))]
-fn get_heic_image_info(_input_path: &Path) -> Result<ImageInfo, String> {
-    Err("当前平台不支持 HEIC/HEIF 图片".to_string())
 }
 
 /// 使用 Rust image 库转换图片
@@ -605,10 +380,11 @@ fn convert_image_with_image_library(
             .map_err(|e| format!("保存TIFF失败: {}", e))?;
         }
         ImageFormat::WebP => {
-            // 使用 WebPEncoder 进行编码
-            let mut output_clone = output_file.try_clone().unwrap();
-            let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut output_clone);
-            img.write_with_encoder(encoder)
+            // 指定 quality 时走有损 VP8 编码，未指定时走无损 VP8L 编码
+            let mut output_clone = output_file
+                .try_clone()
+                .map_err(|e| format!("复制输出文件句柄失败: {}", e))?;
+            crate::utils::image::encode_webp(&img, request.quality, &mut output_clone)
                 .map_err(|e| format!("保存WebP失败: {}", e))?;
         }
         ImageFormat::Ico => {
@@ -699,4 +475,43 @@ pub async fn get_image_exif_data(input_path: String) -> Result<Option<ExifData>,
     let path = validate_input_file(&input_path)?;
     let exif_data = extract_exif_data(&path)?;
     Ok(exif_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn heic_info_and_convert_to_lossy_webp() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_sample.heic");
+        let info = get_image_info_command(fixture.to_string_lossy().into_owned())
+            .await
+            .expect("三平台纯 Rust 应可读取 HEIC 信息");
+        assert_eq!(info.format, "HEIC");
+        assert_eq!(info.dimensions, "32x32");
+
+        let dir = std::env::temp_dir().join("devtools-heic-convert-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_webp = dir.join("out.webp");
+
+        let resp = convert_image(ImageConversionRequest {
+            input_path: fixture.to_string_lossy().into_owned(),
+            output_path: out_webp.to_string_lossy().into_owned(),
+            target_format: "webp".into(),
+            quality: Some(80),
+            width: None,
+            height: None,
+            remove_exif: true,
+            delete_source_file: Some(false),
+        })
+        .await
+        .expect("HEIC 转有损 WebP 应成功");
+        assert!(resp.success);
+        assert!(out_webp.exists());
+
+        let decoded = image::open(&out_webp).expect("输出 WebP 应可正常解码");
+        assert_eq!((decoded.width(), decoded.height()), (32, 32));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -62,8 +62,7 @@ if [ "$(uname)" = "Darwin" ]; then
 </plist>
 PLIST
 
-  # 嵌入 Homebrew 动态库（libheif/pcre2 等绝对路径在用户机器不存在，
-  # 不嵌入会启动即 "Library not loaded"；脚本内含 ad-hoc 重签）
+  # 检查并嵌入非系统动态库（防回归兜底）+ Apple Silicon ad-hoc 重签
   scripts/embed-dylibs.sh
 
   # 最小化二进制（release 时已 strip；debug 保留）

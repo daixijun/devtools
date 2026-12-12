@@ -55,10 +55,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: 安装系统依赖（macOS libheif）
-        if: matrix.os == 'macos-15'
-        run: brew install libheif
-
       - name: 安装系统依赖（Linux gpui/rfd 栈）
         if: matrix.os == 'ubuntu-24.04'
         uses: ./.github/actions/linux-deps

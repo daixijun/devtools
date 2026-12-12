@@ -41,7 +41,7 @@ const SOURCE_FORMATS: &[(&str, &str)] = &[
     ("heic", "HEIC (heic)"),
 ];
 
-/// 目标格式选项（9 项，不含 auto，默认 jpg）。
+/// 目标格式选项（8 项，不含 auto 与仅支持解码的 heic，默认 jpg）。
 const TARGET_FORMATS: &[(&str, &str)] = &[
     ("jpg", "JPG (jpg)"),
     ("jpeg", "JPEG (jpeg)"),
@@ -51,12 +51,11 @@ const TARGET_FORMATS: &[(&str, &str)] = &[
     ("tiff", "TIFF (tiff)"),
     ("webp", "WebP (webp)"),
     ("ico", "ICO (ico)"),
-    ("heic", "HEIC (heic)"),
 ];
 
 /// 自动检测模式下的源扩展名白名单。
 const CONVERTER_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp", "ico", "heic",
+    "jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp", "ico", "heic", "heif",
 ];
 
 /// 尺寸调整模式。
